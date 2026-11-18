@@ -33,11 +33,20 @@ OCSP_MUST_STAPLE="no"
 ## Threshold in days when a certificate must be renewed (default: 30 days)
 THRESHOLD=30
 
-## Amount of seconds to wait for processing of order until erroring out (default: 0 => no timeout)
-ORDER_TIMEOUT=0
+## Amount of seconds to wait for processing of order until erroring out (0 is replaced by 120 by f5acmehandler.sh; never waits forever)
+ORDER_TIMEOUT=120
 
-## Amount of seconds to wait for domain validation processing until erroring out (default: 0 => no timeout)
-VALIDATION_TIMEOUT=0
+## Amount of seconds to wait for domain validation processing until erroring out (0 is replaced by 120 by f5acmehandler.sh)
+VALIDATION_TIMEOUT=120
+
+## Cluster-stability settings (read by f5acmehandler.sh from this file)
+## Max random start delay in seconds for scheduled (non-interactive, non --domain) runs; 0 disables
+START_JITTER_MAX=60
+## Pause BATCH_PAUSE seconds after every BATCH_SIZE renewals so the BIG-IP can recover; BATCH_SIZE=0 disables
+BATCH_SIZE=10
+BATCH_PAUSE=30
+## Max renewals started per run (0 = unlimited); remaining domains are picked up by the next run
+MAX_RENEWALS_PER_RUN=0
 
 ## Option to select the ACMEv2 methods: http-01 (default) or dns-01
 ACME_METHOD="http-01"

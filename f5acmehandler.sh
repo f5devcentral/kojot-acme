@@ -87,6 +87,19 @@ export VERBOSE="no"
 export DEVICEHOOK=""
 export DNSALIAS=""
 
+## Cluster-stability settings (overridable in the global config file)
+export HANDLER_LOCKFILE="/var/run/f5acmehandler.lock"
+export START_JITTER_MAX=60          ## max random start delay (s) for scheduled runs; 0 disables
+export BATCH_SIZE=10                ## renewals per batch; 0 disables batching
+export BATCH_PAUSE=30               ## seconds to pause between batches
+export MAX_RENEWALS_PER_RUN=0       ## max renewals started per run; 0 = unlimited (remainder is picked up next run)
+export DEFAULT_ACME_WAIT=120        ## replaces ORDER_TIMEOUT/VALIDATION_TIMEOUT=0 (= wait forever)
+export TIMEOUT_OPTIONS=""
+export RENEWALS_STARTED=0
+export CERT_CACHE_FILE=""
+export CERT_CACHE_OK="false"
+declare -A CERT_RENEWED=()
+
 ## Function: process_errors --> print error and debug logs to the log file
 f5_process_errors() {
    local ERR="${1}"
@@ -205,6 +218,102 @@ f5_process_config_file() {
          echo "HOOK=\"\${BASEDIR}/f5hook.sh\"" >> "${THIS_COMMAND_CONFIG}"
       fi
    fi
+
+   ## Never wait forever on the ACME server: a hung run holds the lock and the challenge data group entry
+   [[ "${ORDER_TIMEOUT}" =~ ^[1-9][0-9]*$ ]] || ORDER_TIMEOUT="${DEFAULT_ACME_WAIT}"
+   [[ "${VALIDATION_TIMEOUT}" =~ ^[1-9][0-9]*$ ]] || VALIDATION_TIMEOUT="${DEFAULT_ACME_WAIT}"
+   TIMEOUT_OPTIONS="--order-timeout ${ORDER_TIMEOUT} --validation-timeout ${VALIDATION_TIMEOUT}"
+}
+
+
+## Function: load_run_settings --> read global stability settings from the default config file
+f5_load_run_settings() {
+   if [[ -f "${ACMEDIR}/config" ]]; then . "${ACMEDIR}/config"; fi
+   [[ "${START_JITTER_MAX}" =~ ^[0-9]+$ ]] || START_JITTER_MAX=60
+   [[ "${BATCH_SIZE}" =~ ^[0-9]+$ ]] || BATCH_SIZE=10
+   [[ "${BATCH_PAUSE}" =~ ^[0-9]+$ ]] || BATCH_PAUSE=30
+   [[ "${MAX_RENEWALS_PER_RUN}" =~ ^[0-9]+$ ]] || MAX_RENEWALS_PER_RUN=0
+}
+
+
+## Function: run_guard --> random start delay for scheduled runs and a single-instance lock
+## Scheduled runs on many devices/clusters must not start in the same second, and two runs must never overlap.
+f5_run_guard() {
+   if [[ "${INTERACTIVE}" != "true" && -z "${SINGLEDOMAIN}" && "${START_JITTER_MAX}" -gt 0 ]]
+   then
+      local delay=$(( RANDOM % (START_JITTER_MAX + 1) ))
+      f5_process_errors "DEBUG (handler: run guard) start jitter ${delay}s\n"
+      sleep "${delay}"
+   fi
+
+   exec 9>"${HANDLER_LOCKFILE}" || { f5_process_errors "PANIC: Cannot open lock file ${HANDLER_LOCKFILE}\n"; exit 1; }
+   if ! flock -n 9
+   then
+      f5_process_errors "PANIC: Another f5acmehandler run is in progress. Skipping this run (pending domains are handled by the next scheduled run).\n"
+      echo -e "\nAnother f5acmehandler run is in progress. Skipping this run.\n"
+      exit 0
+   fi
+}
+
+
+## Function: build_cert_cache --> one bulk tmsh call replaces two tmsh calls per domain (existence + expiration)
+f5_build_cert_cache() {
+   CERT_CACHE_OK="false"
+   CERT_CACHE_FILE=$(umask 077 && mktemp)
+   trap 'rm -f "${CERT_CACHE_FILE}"' EXIT
+   if tmsh list sys crypto cert 2>/dev/null | awk '
+         /^sys crypto cert / { name=$4; print "E\t" name; next }
+         $1 == "expiration" { $1=""; sub(/^ /,""); print "X\t" name "\t" $0 }' > "${CERT_CACHE_FILE}" && [[ -s "${CERT_CACHE_FILE}" ]]
+   then
+      CERT_CACHE_OK="true"
+      f5_process_errors "DEBUG (handler: cert cache) $(grep -c '^E' "${CERT_CACHE_FILE}") certificates cached\n"
+   else
+      f5_process_errors "DEBUG (handler: cert cache) bulk listing unavailable, using per-certificate lookups\n"
+   fi
+}
+
+## Cached lookups fall back to a live tmsh call when the cache is unusable or the alias was changed during this run
+f5_cert_exists() {
+   local alias="${1}"
+   if [[ "${CERT_CACHE_OK}" == "true" && -z "${CERT_RENEWED[$alias]:-}" ]]
+   then
+      awk -F'\t' -v a="${alias}" '$1 == "E" && $2 == a { f=1 } END { exit !f }' "${CERT_CACHE_FILE}"
+   else
+      [[ "$(tmsh list sys crypto cert "${alias}" 2>&1)" != "" ]]
+   fi
+}
+
+f5_cert_expiration() {
+   local alias="${1}" value=""
+   if [[ "${CERT_CACHE_OK}" == "true" && -z "${CERT_RENEWED[$alias]:-}" ]]
+   then
+      value=$(awk -F'\t' -v a="${alias}" '$1 == "X" && $2 == a { print $3; exit }' "${CERT_CACHE_FILE}")
+   fi
+   if [[ -z "${value}" ]]
+   then
+      value=$(tmsh list sys crypto cert "${alias}" | grep expiration | awk '{$1=$1}1' | sed 's/expiration //')
+   fi
+   echo "${value}"
+}
+
+
+## Function: renewal_slot --> pace renewals in batches so mcpd/restjavad can recover between them
+## Returns 1 when the per-run maximum is reached (the domain is picked up by the next run).
+f5_renewal_slot() {
+   local DOMAIN="${1}"
+   if [[ "${MAX_RENEWALS_PER_RUN}" -gt 0 && "${RENEWALS_STARTED}" -ge "${MAX_RENEWALS_PER_RUN}" ]]
+   then
+      f5_process_errors "DEBUG: MAX_RENEWALS_PER_RUN (${MAX_RENEWALS_PER_RUN}) reached - deferring ${DOMAIN} to the next run\n"
+      echo "    MAX_RENEWALS_PER_RUN (${MAX_RENEWALS_PER_RUN}) reached - deferring ${DOMAIN} to the next run." >> ${REPORT}
+      return 1
+   fi
+   if [[ "${BATCH_SIZE}" -gt 0 && "${RENEWALS_STARTED}" -gt 0 && $(( RENEWALS_STARTED % BATCH_SIZE )) -eq 0 && "${BATCH_PAUSE}" -gt 0 ]]
+   then
+      f5_process_errors "DEBUG: batch of ${BATCH_SIZE} renewals completed - pausing ${BATCH_PAUSE}s\n"
+      sleep "${BATCH_PAUSE}"
+   fi
+   RENEWALS_STARTED=$(( RENEWALS_STARTED + 1 ))
+   return 0
 }
 
 
@@ -214,13 +323,15 @@ f5_process_config_file() {
 ## present, or updates the existing cert/key via TMSH transaction.
 f5_generate_new_cert_key() {
    local DOMAIN="${1}" COMMAND="${2}" ALIAS="${3}"
+   f5_renewal_slot "${DOMAIN}" || return 0
    if [[ -z "$ALIAS" ]]; then ALIAS="${DOMAIN}"; fi
    f5_process_errors "DEBUG (handler function: f5_generate_new_cert_key)\n   DOMAIN=${DOMAIN}\n   COMMAND=${COMMAND}\n   ALIAS=${ALIAS}\n"
 
    ## Trigger ACME client. All BIG-IP certificate management is then handled by the hook script
    ## --alias is passed to the hook script through ${COMMAND}
    ##### cmd="${ACMEDIR}/dehydrated ${STANDARD_OPTIONS} -t ${ACME_METHOD} -c -g -d ${DOMAIN} $(echo ${COMMAND} | tr -d '"')"
-   cmd="f5_process_dehydrated ${STANDARD_OPTIONS} -t ${ACME_METHOD} -c -g -d ${DOMAIN} $(echo ${COMMAND} | tr -d '"')"
+   cmd="f5_process_dehydrated ${STANDARD_OPTIONS} ${TIMEOUT_OPTIONS} -t ${ACME_METHOD} -c -g -d ${DOMAIN} $(echo ${COMMAND} | tr -d '"')"
+   CERT_RENEWED["${ALIAS}"]=1
    
    f5_process_errors "DEBUG (handler: ACME client command):\n$cmd\n"
    do=$(REPORT=${REPORT} eval $cmd 2>&1 | cat | sed 's/^/    /')
@@ -232,10 +343,10 @@ f5_generate_new_cert_key() {
       f5_process_errors "PANIC: Connectivity error for (${DOMAIN}). Please verify configuration (${COMMAND}).\n\n"
       echo "    PANIC: Connectivity error for (${DOMAIN}). Please verify configuration (${COMMAND})." >> ${REPORT}
       continue
-   elif [[ $do =~ "ERROR: Timed out waiting for processing of domain validation (still pending)" ]]
+   elif [[ $do =~ "ERROR: Timed out waiting for processing of domain validation" || $do =~ "ERROR: Timed out waiting for processing of order" ]]
    then
-      f5_process_errors "PANIC: Timed out waiting for processing of domain validation for (${DOMAIN}).\n\n"
-      echo "    PANIC: Timed out waiting for processing of domain validation for (${DOMAIN})." >> ${REPORT}
+      f5_process_errors "PANIC: Timed out waiting for the ACME server for (${DOMAIN}).\n\n"
+      echo "    PANIC: Timed out waiting for the ACME server for (${DOMAIN})." >> ${REPORT}
       continue
    elif [[ $do =~ "ERROR: An error occurred" ]]
    then
@@ -256,6 +367,7 @@ f5_generate_new_cert_key() {
 ## the renewed certificate and replaces the existing certificate via TMSH transaction.
 f5_generate_cert_from_csr() {
    local DOMAIN="${1}" COMMAND="${2}" ALIAS="${3}"
+   f5_renewal_slot "${DOMAIN}" || return 0
    if [[ -z "$ALIAS" ]]; then ALIAS="${DOMAIN}"; fi
    f5_process_errors "DEBUG (handler function: f5_generate_cert_from_csr)\n   DOMAIN=${DOMAIN}\n   COMMAND=${COMMAND}\n   ALIAS=${ALIAS}\n"
 
@@ -288,7 +400,8 @@ f5_generate_cert_from_csr() {
 
    ## Trigger ACME client and dump renewed cert to certs/{domain}/cert.pem
    ##### cmd="${ACMEDIR}/dehydrated ${STANDARD_OPTIONS} -t ${ACME_METHOD} -s ${ACMEDIR}/certs/${ALIAS}/cert.csr $(echo ${COMMAND} | tr -d '"')"
-   cmd="f5_process_dehydrated ${STANDARD_OPTIONS} -t ${ACME_METHOD} -s ${ACMEDIR}/certs/${ALIAS}/cert.csr $(echo ${COMMAND} | tr -d '"')"
+   cmd="f5_process_dehydrated ${STANDARD_OPTIONS} ${TIMEOUT_OPTIONS} -t ${ACME_METHOD} -s ${ACMEDIR}/certs/${ALIAS}/cert.csr $(echo ${COMMAND} | tr -d '"')"
+   CERT_RENEWED["${ALIAS}"]=1
 
    f5_process_errors "DEBUG (handler: ACME client command):\n   $cmd\n"
    do=$(eval $cmd 2>&1 | cat | sed 's/^/    /')
@@ -449,8 +562,7 @@ f5_process_handler_config() {
    f5_process_errors "DEBUG (handler function: f5_process_handler_config)\n   VAR: DOMAIN=${DOMAIN}\n   VAR: COMMAND=${COMMAND}\n"
 
    ## Error test: check if cert exists in BIG-IP config
-   # certexists=true && [[ "$(tmsh list sys crypto cert ${ALIAS} 2>&1)" == "" ]] && certexists=false
-   certexists=true && [[ "$(tmsh list sys crypto cert "${ALIAS}" 2>&1)" == "" ]] && certexists=false
+   certexists=true; f5_cert_exists "${ALIAS}" || certexists=false
 
    if [[ "$ALWAYS_GENERATE_KEY" == "true" ]]
    then
@@ -475,8 +587,7 @@ f5_process_handler_config() {
          ## Certificate exists and is not expired. Check for FORCERENEW and collect today's date and certificate expiration date
          if [[ ! "${FORCERENEW}" == "yes" ]]
          then
-            # date_cert=$(tmsh list sys crypto cert ${ALIAS} | grep expiration | awk '{$1=$1}1' | sed 's/expiration //')
-            date_cert=$(tmsh list sys crypto cert "${ALIAS}" | grep expiration | awk '{$1=$1}1' | sed 's/expiration //')
+            date_cert=$(f5_cert_expiration "${ALIAS}")
             date_cert=$(date -d "$date_cert" "+%Y%m%d")
             date_today=$(date +"%Y%m%d")
             date_test=$(( ($(date -d "$date_cert" +%s) - $(date -d "$date_today" +%s)) / 86400 ))
@@ -522,8 +633,7 @@ f5_process_handler_config() {
          ## Certificate exists and is not expired. Check for FORCERENEW and collect today's date and certificate expiration date
          if [[ ! "${FORCERENEW}" == "yes" ]]
          then
-            # date_cert=$(tmsh list sys crypto cert ${ALIAS} | grep expiration | awk '{$1=$1}1' | sed 's/expiration //')
-            date_cert=$(tmsh list sys crypto cert "${ALIAS}" | grep expiration | awk '{$1=$1}1' | sed 's/expiration //')
+            date_cert=$(f5_cert_expiration "${ALIAS}")
             date_cert=$(date -d "$date_cert" "+%Y%m%d")
             date_today=$(date +"%Y%m%d")
             date_test=$(( ($(date -d "$date_cert" +%s) - $(date -d "$date_today" +%s)) / 86400 ))
@@ -862,6 +972,10 @@ f5_process_uninstall() {
 
 ## Function: process_handler_main --> loop through config data group and pass DOMAIN and COMMAND values to client handlers
 f5_process_handler_main() {
+   ## Stability guards: global settings, start jitter and single-instance lock
+   f5_load_run_settings
+   f5_run_guard
+
    ## Test for and only run on active BIG-IP
    ACTIVE=$(tmsh show cm failover-status | grep ACTIVE | wc -l)
    if [[ "${ACTIVE}" = "1" ]]
@@ -873,6 +987,9 @@ f5_process_handler_main() {
 
       ## Create wellknown folder
       mkdir -p /tmp/wellknown > /dev/null 2>&1
+
+      ## Single bulk listing of all certificates (instead of 2 tmsh calls per domain)
+      f5_build_cert_cache
       
       ## Read from the config data group and loop through keys:values
       # config=true && [[ "$(tmsh list ltm data-group internal ${DGCONFIG} 2>&1)" =~ "was not found" ]] && config=false
