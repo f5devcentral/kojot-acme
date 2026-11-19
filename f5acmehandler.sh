@@ -98,6 +98,7 @@ export MAX_RENEWALS_PER_RUN=0       ## max renewals started per run; 0 = unlimit
 export DEFAULT_ACME_WAIT=120        ## replaces ORDER_TIMEOUT/VALIDATION_TIMEOUT=0 (= wait forever)
 export TIMEOUT_OPTIONS=""
 export RENEWALS_STARTED=0
+export DRYRUN="no"
 export STAT_TOTAL=0
 export STAT_DONE=0
 export STAT_SKIPPED=0
@@ -1000,9 +1001,165 @@ f5_process_uninstall() {
 
 
 ## Function: process_handler_main --> loop through config data group and pass DOMAIN and COMMAND values to client handlers
+## Function: dryrun_bucket --> map days until expiry to a distribution bucket
+f5_dryrun_bucket() {
+   local d="${1}"
+   if   (( d < 0 ));  then echo "expired"
+   elif (( d <= 3 )); then echo "0-3"
+   elif (( d <= 7 )); then echo "4-7"
+   elif (( d <= 14 )); then echo "8-14"
+   elif (( d <= 30 )); then echo "15-30"
+   elif (( d <= 60 )); then echo "31-60"
+   elif (( d <= 90 )); then echo "61-90"
+   else echo ">90"
+   fi
+}
+
+## Function: dryrun_threshold --> renewal threshold for a config entry (read in a subshell: no side effects on this run)
+f5_dryrun_threshold() {
+   local cfg="${ACMEDIR}/config"
+   if [[ "${1}" =~ "--config " ]]; then cfg=$(echo "${1}" | sed -E 's/.*--config[[:space:]]+([^[:space:]]+).*/\1/;s/"//g'); fi
+   ( THRESHOLD=30; [[ -f "${cfg}" ]] && . "${cfg}" >/dev/null 2>&1; echo "${THRESHOLD}" )
+}
+
+## Function: dryrun --> read-only overview of certificate expiry and the work a real run would do.
+## Uses only tmsh reads (one data group listing + the bulk certificate cache). No ACME calls, no certificate/iFile changes, no lock.
+f5_process_dryrun() {
+   local IFS=";" v dom cmd alias ca thr cfg exp date_cert days today today_s b c maxc bar
+   local n_total=0 n_invalid=0 n_missing=0 n_expired=0 n_due=0 n_ok=0 n_wild=0
+   local min_days="" max_days="" planned started deferred batches pause_total=0
+   local -A bucket=() ca_count=() thr_cache=()
+   local order=("expired" "0-3" "4-7" "8-14" "15-30" "31-60" "61-90" ">90")
+   local records due_file dom_regex='^(\*\.)?([a-zA-Z0-9](([a-zA-Z0-9-]){0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$'
+
+   local dgs dg dgdata
+   IFS=' ' read -ra dgs <<< "${DGCONFIG}"
+   records=""
+   for dg in "${dgs[@]}"
+   do
+      dgdata=$(tmsh list ltm data-group internal "${dg}" one-line 2>&1)
+      if [[ "${dgdata}" =~ "was not found" ]]
+      then
+         echo "ERROR: cannot read the ${dg} data group" >&2
+         return 1
+      fi
+      records+="$(echo "${dgdata}" | sed -e 's/^.* records { //;s/ \} type string \}//;s/ { data /=/g;s/ \} /;/g;s/ \}//');"
+   done
+   f5_build_cert_cache
+
+   due_file=$(umask 077 && mktemp)
+   today=$(date +%Y%m%d); today_s=$(date -d "${today}" +%s)
+
+   for v in ${records}
+   do
+      [[ -z "${v}" ]] && continue
+      dom=$(echo "${v%%=*}" | sed 's/\\\*/*/g')
+      cmd="${v#*=}"
+      if [[ -n "${SINGLEDOMAIN}" && "${SINGLEDOMAIN}" != "${dom}" ]]; then continue; fi
+      n_total=$(( n_total + 1 ))
+
+      if [[ ! "${dom}" =~ ${dom_regex} || ! "${cmd}" =~ "--ca " ]]; then n_invalid=$(( n_invalid + 1 )); continue; fi
+      [[ "${dom}" == \** ]] && n_wild=$(( n_wild + 1 ))
+
+      if [[ "${cmd}" =~ "--alias " ]]
+      then alias=$(echo "${cmd}" | sed -E 's/.*(--alias+\s[^[:space:]]+).*/\1/g;s/"//g;s/--alias //g')
+      else alias="${dom}"
+      fi
+      ca=$(echo "${cmd}" | sed -nE 's/.*--ca[[:space:]]+"?([^[:space:]"]+).*/\1/p')
+      ca_count[${ca}]=$(( ${ca_count[${ca}]:-0} + 1 ))
+
+      cfg="default"; [[ "${cmd}" =~ "--config " ]] && cfg=$(echo "${cmd}" | sed -E 's/.*--config[[:space:]]+([^[:space:]]+).*/\1/;s/"//g')
+      [[ -n "${thr_cache[${cfg}]:-}" ]] || thr_cache[${cfg}]=$(f5_dryrun_threshold "${cmd}")
+      thr="${thr_cache[${cfg}]}"
+      [[ "${FORCERENEW}" == "yes" ]] && thr=99999
+
+      if ! f5_cert_exists "${alias}"
+      then
+         n_missing=$(( n_missing + 1 ))
+         printf '%s\t%s\n' "-99999" "${dom}" >> "${due_file}"
+         continue
+      fi
+
+      exp=$(f5_cert_expiration "${alias}")
+      date_cert=$(date -d "${exp}" "+%Y%m%d" 2>/dev/null)
+      if [[ -z "${date_cert}" ]]; then n_invalid=$(( n_invalid + 1 )); continue; fi
+      days=$(( ( $(date -d "${date_cert}" +%s) - today_s ) / 86400 ))
+      [[ -z "${min_days}" || ${days} -lt ${min_days} ]] && min_days=${days}
+      [[ -z "${max_days}" || ${days} -gt ${max_days} ]] && max_days=${days}
+      b=$(f5_dryrun_bucket "${days}")
+      bucket[${b}]=$(( ${bucket[${b}]:-0} + 1 ))
+      (( days < 0 )) && n_expired=$(( n_expired + 1 ))
+      if (( days <= thr ))
+      then
+         n_due=$(( n_due + 1 ))
+         printf '%s\t%s\n' "${days}" "${dom}" >> "${due_file}"
+      else
+         n_ok=$(( n_ok + 1 ))
+      fi
+   done
+
+   planned=$(( n_missing + n_due )); started=${planned}; deferred=0
+   if (( MAX_RENEWALS_PER_RUN > 0 && planned > MAX_RENEWALS_PER_RUN )); then started=${MAX_RENEWALS_PER_RUN}; deferred=$(( planned - MAX_RENEWALS_PER_RUN )); fi
+   batches=0
+   if (( BATCH_SIZE > 0 && started > 0 )); then batches=$(( (started + BATCH_SIZE - 1) / BATCH_SIZE )); pause_total=$(( (batches - 1) * BATCH_PAUSE )); fi
+
+   maxc=1; for b in "${order[@]}"; do c=${bucket[${b}]:-0}; (( c > maxc )) && maxc=${c}; done
+
+   echo
+   echo "ACME dry run - read-only: no ACME calls, no certificate changes, no F5 writes"
+   echo "  Date: $(date '+%Y-%m-%d %H:%M:%S')   Threshold (default config): ${THRESHOLD} days$([[ "${FORCERENEW}" == "yes" ]] && echo '   (--force: everything counts as due)')"
+   echo
+   echo "Configuration${SINGLEDOMAIN:+ (filtered on ${SINGLEDOMAIN})}"
+   printf '  %-34s %s\n' "domains configured"            "${n_total}"
+   printf '  %-34s %s\n' "wildcard domains"              "${n_wild}"
+   printf '  %-34s %s\n' "invalid entries"               "${n_invalid}"
+   printf '  %-34s %s\n' "certificate missing on F5"     "${n_missing}"
+   printf '  %-34s %s\n' "expired"                       "${n_expired}"
+   printf '  %-34s %s\n' "due for renewal (<= threshold)" "${n_due}"
+   printf '  %-34s %s\n' "within threshold (no action)"  "${n_ok}"
+   [[ -n "${min_days}" ]] && printf '  %-34s %s\n' "days until expiry (min / max)" "${min_days} / ${max_days}"
+   echo
+   echo "Time until expiry (days)"
+   for b in "${order[@]}"
+   do
+      c=${bucket[${b}]:-0}
+      bar=$(printf '%*s' $(( (c * 30 + maxc - 1) / maxc )) '' | tr ' ' '#')
+      printf '  %-8s %5d  %s\n' "${b}" "${c}" "${bar}"
+   done
+   echo
+   echo "Planned work of a real run"
+   printf '  %-34s %s\n' "renewals/issues that would start" "${started}"
+   printf '  %-34s %s\n' "deferred to next run"          "${deferred}  (MAX_RENEWALS_PER_RUN=${MAX_RENEWALS_PER_RUN})"
+   printf '  %-34s %s\n' "batches"                       "${batches} x max ${BATCH_SIZE}, minimum pause time ${pause_total}s (BATCH_PAUSE=${BATCH_PAUSE}s, excl. ACME time)"
+   echo
+   echo "Domains per CA"
+   for c in "${!ca_count[@]}"; do printf '  %-34s %s\n' "${c:-unknown}" "${ca_count[${c}]}"; done
+   if [[ -s "${due_file}" ]]
+   then
+      echo
+      echo "Most urgent domains (max 10, soonest first; note: a real run processes in data group order, not by urgency)"
+      sort -n "${due_file}" | head -10 | awk -F'\t' '{ printf "  %-45s %s\n", $2, ($1 == -99999 ? "no certificate" : $1 " days") }'
+   fi
+   echo
+
+   f5_process_errors "INFO DRYRUN: total=${n_total} invalid=${n_invalid} missing=${n_missing} expired=${n_expired} due=${n_due} ok=${n_ok} would_start=${started} deferred=${deferred}\n"
+   rm -f "${due_file}"
+   return 0
+}
+
+
 f5_process_handler_main() {
    ## Stability guards: global settings, start jitter and single-instance lock
    f5_load_run_settings
+
+   ## Dry run: read-only overview, no lock/jitter/ACME/iFile access
+   if [[ "${DRYRUN}" == "yes" ]]
+   then
+      f5_process_dryrun; local rc=$?
+      rm -f "${REPORT}"
+      exit ${rc}
+   fi
+
    f5_run_guard
 
    ## Test for and only run on active BIG-IP
@@ -1057,6 +1214,7 @@ f5_process_handler_main() {
 f5_command_help() {
   printf "\nUsage: %s [--help]\n"
   printf "Usage: %s [--force] [--domain <domain>]\n"
+  printf "Usage: %s [--dryrun] [--domain <domain>]\n"
   printf "Usage: %s [--listaccounts]\n"
   printf "Usage: %s [--schedule <cron>]\n"
   printf "Usage: %s [--testrevocation <domain>]\n"
@@ -1068,6 +1226,7 @@ f5_command_help() {
   printf -- "\nParameters:\n"
   printf " --help:\t\t\tPrint this help information\n"
   printf " --force:\t\t\tForce renewal (override data checks)\n"
+  printf " --dryrun:\t\t\tRead-only summary: expiry distribution, due/expired/missing certs and planned work. No renewals\n"
   printf " --domain <domain>:\t\tRenew a single domain (ex. --domain www.f5labs.com)\n"
   printf " --listaccounts:\t\tPrint a list of all registered ACME providers\n"
   printf " --schedule <cron>:\t\tInstall/update the scheduler. See REPO for scheduling instructions\n"
@@ -1129,6 +1288,11 @@ f5_main() {
          --force)
            echo "  Command Line Option Specified: --force" >> ${REPORT}
            FORCERENEW="yes"
+           ;;
+
+         --dryrun)
+           echo "  Command Line Option Specified: --dryrun" >> ${REPORT}
+           DRYRUN="yes"
            ;;
 
          --save)

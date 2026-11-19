@@ -191,6 +191,7 @@ The ```f5acmehandler.sh``` utility script also supports a set of commandline opt
 |-------------------------------|--------------------------------------------------------------------------------------------------|
 | --force                       | Overrides the default certificate renewal threshold check (default 30 days)                     |
 | --domain [domain]             | Performs ACME renewal functions for a single specified domain. Can be combined with --force<br />Examples:<br />--domain www.foo.com<br />--domain www.bar.com --force      |
+| --dryrun                      | Read-only summary (expiry distribution, missing/expired/due certificates, planned work); no ACME calls or changes. Combine with --domain or --force |
 | --listaccounts                | Lists the registered ACME provider accounts                                                      |
 | --schedule [cron]             | Takes a cron string and installs this utility as a cron-scheduled process                        |
 | --testrevocation [domain]     | Attempt to performs an OCSP revocation check on an existing certificate (domain)
