@@ -62,6 +62,8 @@ export DNS_DELAY=10
 export DNS_2_PHASE=false
 export INTERACTIVE="false"
 export DEBUGLOG=false
+export INFOLOG=true
+export REPORT_FILE=""
 export ERRORLOG=true
 export CHECK_REVOCATION=false
 export ALWAYS_GENERATE_KEY=false
@@ -96,6 +98,12 @@ export MAX_RENEWALS_PER_RUN=0       ## max renewals started per run; 0 = unlimit
 export DEFAULT_ACME_WAIT=120        ## replaces ORDER_TIMEOUT/VALIDATION_TIMEOUT=0 (= wait forever)
 export TIMEOUT_OPTIONS=""
 export RENEWALS_STARTED=0
+export STAT_TOTAL=0
+export STAT_DONE=0
+export STAT_SKIPPED=0
+export STAT_DEFERRED=0
+export STAT_ERRORS=0
+export RUN_START=0
 export CERT_CACHE_FILE=""
 export CERT_CACHE_OK="false"
 declare -A CERT_RENEWED=()
@@ -105,6 +113,7 @@ f5_process_errors() {
    local ERR="${1}"
    timestamp=$(date +%F_%T)
    if [[ "$ERR" =~ ^"ERROR" && "$ERRORLOG" == "true" ]]; then echo "    $ERR" >> ${REPORT} && echo -e ">> [${timestamp}]  ${ERR}" >> ${LOGFILE}; if [ -n "$SYSLOG" ]; then /usr/bin/logger -p "${SYSLOG}" "ACME LOG: [${timestamp}]  ${ERR}"; fi; fi
+   if [[ "$ERR" =~ ^"INFO" && "$INFOLOG" == "true" ]]; then echo -e ">> [${timestamp}]  ${ERR}" >> ${LOGFILE}; if [ -n "$SYSLOG" ]; then /usr/bin/logger -p "${SYSLOG}" "ACME LOG: [${timestamp}] ${ERR}"; fi; fi
    if [[ "$ERR" =~ ^"DEBUG" && "$DEBUGLOG" == "true" ]]; then echo -e ">> [${timestamp}]  ${ERR}" >> ${LOGFILE}; if [ -n "$SYSLOG" ]; then /usr/bin/logger -p "${SYSLOG}" "ACME LOG: [${timestamp}] ${ERR}"; fi; fi
    if [[ "$ERR" =~ ^"PANIC" ]]; then echo "    $ERR" >> ${REPORT} && echo -e ">> [${timestamp}]  ${ERR}" >> ${LOGFILE}; if [ -n "$SYSLOG" ]; then /usr/bin/logger -p "${SYSLOG}" "ACME LOG: [${timestamp}] ${ERR}"; fi; fi
    if [[ "$VERBOSE" == "yes" ]]; then echo -e ">> [${timestamp}]  ${ERR}" && echo -e ">> [${timestamp}]  ${ERR}" >> ${LOGFILE}; if [ -n "$SYSLOG" ]; then /usr/bin/logger -p "${SYSLOG}" "ACME LOG: [${timestamp}] ${ERR}"; fi; fi
@@ -156,6 +165,20 @@ f5_process_report() {
       fi   
    fi
    # echo -e $(cat ${TMPREPORT})
+
+   ## Optionally keep a copy of the report of the latest run on disk (independent of e-mail reporting)
+   if [[ -n "${REPORT_FILE}" ]]
+   then
+      cp "${TMPREPORT}" "${REPORT_FILE}" 2>/dev/null && chmod 600 "${REPORT_FILE}" || f5_process_errors "ERROR: Could not write the report to ${REPORT_FILE}\n"
+   fi
+}
+
+
+## Function: log_summary --> one INFO line (log file + report) with the totals of this run
+f5_log_summary() {
+   local line="SUMMARY: total=${STAT_TOTAL} checked=${STAT_DONE} renewals_started=${RENEWALS_STARTED} skipped_within_threshold=${STAT_SKIPPED} deferred=${STAT_DEFERRED} acme_errors=${STAT_ERRORS} duration=$(( SECONDS - RUN_START ))s"
+   f5_process_errors "INFO ${line}\n"
+   echo -e "\n  ${line}" >> ${REPORT}
 }
 
 
@@ -303,13 +326,14 @@ f5_renewal_slot() {
    local DOMAIN="${1}"
    if [[ "${MAX_RENEWALS_PER_RUN}" -gt 0 && "${RENEWALS_STARTED}" -ge "${MAX_RENEWALS_PER_RUN}" ]]
    then
+      STAT_DEFERRED=$(( STAT_DEFERRED + 1 ))
       f5_process_errors "DEBUG: MAX_RENEWALS_PER_RUN (${MAX_RENEWALS_PER_RUN}) reached - deferring ${DOMAIN} to the next run\n"
       echo "    MAX_RENEWALS_PER_RUN (${MAX_RENEWALS_PER_RUN}) reached - deferring ${DOMAIN} to the next run." >> ${REPORT}
       return 1
    fi
    if [[ "${BATCH_SIZE}" -gt 0 && "${RENEWALS_STARTED}" -gt 0 && $(( RENEWALS_STARTED % BATCH_SIZE )) -eq 0 && "${BATCH_PAUSE}" -gt 0 ]]
    then
-      f5_process_errors "DEBUG: batch of ${BATCH_SIZE} renewals completed - pausing ${BATCH_PAUSE}s\n"
+      f5_process_errors "INFO PROGRESS: batch of ${BATCH_SIZE} renewals completed - domains_checked=${STAT_DONE}/${STAT_TOTAL} renewals_started=${RENEWALS_STARTED} deferred=${STAT_DEFERRED} - pausing ${BATCH_PAUSE}s\n"
       sleep "${BATCH_PAUSE}"
    fi
    RENEWALS_STARTED=$(( RENEWALS_STARTED + 1 ))
@@ -336,6 +360,7 @@ f5_generate_new_cert_key() {
    f5_process_errors "DEBUG (handler: ACME client command):\n$cmd\n"
    do=$(REPORT=${REPORT} eval $cmd 2>&1 | cat | sed 's/^/    /')
    f5_process_errors "DEBUG (handler: ACME client output):\n$do\n"
+   [[ $do =~ "ERROR:" ]] && STAT_ERRORS=$(( STAT_ERRORS + 1 ))
 
    ## Catch connectivity errors
    if [[ $do =~ "ERROR: Problem connecting to server" ]]
@@ -406,6 +431,7 @@ f5_generate_cert_from_csr() {
    f5_process_errors "DEBUG (handler: ACME client command):\n   $cmd\n"
    do=$(eval $cmd 2>&1 | cat | sed 's/^/    /')
    f5_process_errors "DEBUG (handler: ACME client output):\n$do\n"
+   [[ $do =~ "ERROR:" ]] && STAT_ERRORS=$(( STAT_ERRORS + 1 ))
 
    ## Catch connectivity errors
    if [[ $do =~ "ERROR: Problem connecting to server" ]]
@@ -465,6 +491,7 @@ f5_process_handler_config() {
       f5_process_errors "DEBUG (handler function: f5_process_handler_config)\n   --domain argument specified for ($DOMAIN).\n"
    fi
 
+   STAT_DONE=$(( STAT_DONE + 1 ))
    echo "\n    Processing for domain: ${DOMAIN}" >> ${REPORT}
 
 
@@ -607,6 +634,7 @@ f5_process_handler_config() {
          else
             f5_process_errors "DEBUG: ALWAYS_GENERATE_KEY is true, certificate exists, and bypassing renewal process for ${DOMAIN} - Certificate within threshold\n"
             echo "    ALWAYS_GENERATE_KEY is true, certificate exists, and bypassing renewal process for ${DOMAIN} - Certificate within threshold" >> ${REPORT}
+            STAT_SKIPPED=$(( STAT_SKIPPED + 1 ))
          fi
       fi
    
@@ -653,6 +681,7 @@ f5_process_handler_config() {
          else
             f5_process_errors "DEBUG: ALWAYS_GENERATE_KEY is false, certificate exists, and bypassing renewal process for ${DOMAIN} - Certificate within threshold\n"
             echo "    ALWAYS_GENERATE_KEY is false, certificate exists, and bypassing renewal process for ${DOMAIN} - Certificate within threshold" >> ${REPORT}
+            STAT_SKIPPED=$(( STAT_SKIPPED + 1 ))
          fi
       fi
    fi
@@ -991,27 +1020,23 @@ f5_process_handler_main() {
       ## Single bulk listing of all certificates (instead of 2 tmsh calls per domain)
       f5_build_cert_cache
       
-      ## Read from the config data group and loop through keys:values
-      # config=true && [[ "$(tmsh list ltm data-group internal ${DGCONFIG} 2>&1)" =~ "was not found" ]] && config=false
-      # if ($config)
-      # then
-      #    IFS=";" && for v in $(tmsh list ltm data-group internal ${DGCONFIG} one-line | sed -e 's/^.* records { //;s/ \} type string \}//;s/ { data /=/g;s/ \} /;/g;s/ \}//'); do f5_process_handler_config $v; done
-      # else
-      #    f5_process_errors "PANIC: There was an error accessing the ${DGCONFIG} data group. Please re-install.\n"
-      #    echo "    PANIC: There was an error accessing the ${DGCONFIG} data group" >> ${REPORT}
-      #    f5_process_report "${REPORT}"
-      #    exit 1
-      # fi
-      ## Read from the config data group(s) and loop through keys:values
+      ## Read from the config data group(s), collect the records and loop through key:values
+      RUN_START=${SECONDS}
+      records=""
       for DG in ${DGCONFIG}; do
          config=true && [[ "$(tmsh list ltm data-group internal ${DG} 2>&1)" =~ "was not found" ]] && config=false
          if ($config); then
-            IFS=";" && for v in $(tmsh list ltm data-group internal ${DG} one-line | sed -e 's/^.* records { //;s/ \} type string \}//;s/ { data /=/g;s/ \} /;/g;s/ \}//'); do f5_process_handler_config $v; done
+            records+="$(tmsh list ltm data-group internal ${DG} one-line | sed -e 's/^.* records { //;s/ \} type string \}//;s/ { data /=/g;s/ \} /;/g;s/ \}//');"
          else
             f5_process_errors "PANIC: There was an error accessing the ${DG} data group. Please re-install.\n"
             echo "    PANIC: There was an error accessing the ${DG} data group" >> ${REPORT}
          fi
       done
+      STAT_TOTAL=$(printf '%s' "${records}" | tr ';' '\n' | grep -c .)
+      f5_process_errors "INFO Run started: ${STAT_TOTAL} domains configured, BATCH_SIZE=${BATCH_SIZE} BATCH_PAUSE=${BATCH_PAUSE} MAX_RENEWALS_PER_RUN=${MAX_RENEWALS_PER_RUN}\n"
+      IFS=";"
+      for v in ${records}; do f5_process_handler_config $v; done
+      f5_log_summary
 
       ## Call process_put_configs to push local state data into central iFile store
       f5_process_put_configs

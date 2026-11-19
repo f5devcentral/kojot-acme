@@ -77,8 +77,14 @@ CHECK_REVOCATION=false
 ## Set to true to generate error logging (default: true)
 ERRORLOG=true
 
+## Set to true to log INFO lines (run start, progress per batch, run summary) to the log file (default: true)
+INFOLOG=true
+
 ## Set to true to generate debug logging (default: false)
 DEBUGLOG=false
+
+## Path to write the report of the latest run to (overwritten each run, independent of e-mail reporting). Empty disables (default: empty)
+REPORT_FILE=""
 
 ## Set to a Syslog facility and severity level if Syslog is required for log events (ex. local0.err). Leave empty to disable Syslog.
 SYSLOG=""
