@@ -54,11 +54,11 @@ noglob_clear() {
 
 # Generate json.sh path matching string
 json_path() {
-	if [ ! "${1}" = "-p" ]; then
-		printf '"%s"' "${1}"
-	else
-		printf '%s' "${2}"
-	fi
+        if [ ! "${1}" = "-p" ]; then
+                printf '"%s"' "${1}"
+        else
+                printf '%s' "${2}"
+        fi
 }
 
 # Get string value from json dictionary
@@ -223,8 +223,8 @@ jsonsh() {
       # At this point, the only valid single-character tokens are digits.
       ''|[!0-9]) throw "EXPECTED value GOT ${token:-EOF}" ;;
       *) value="${token//\\\///}"
-         # replace solidus ("\/") in json strings with normalized value: "/"
-         ;;
+        # replace solidus ("\/") in json strings with normalized value: "/"
+        ;;
     esac
     [ "$value" = '' ] && return
     [ -z "$jpath" ] && return # do not print head
@@ -521,6 +521,10 @@ load_config() {
   # since it's a non-issue and trying to fix existing installations would be too much
   # trouble
   CAHASH="$(echo "${CA}" | urlbase64)"
+  ## KOJOT UPDATE: separate account folder per EAB key id (multiple EAB accounts on one CA)
+  if [[ -z "${ACCOUNTDIR}" && -n "${EAB_KID:-}" ]]; then
+    ACCOUNTDIR="${BASEDIR}/accounts/eab-${EAB_KID//[^a-zA-Z0-9._-]/_}"
+  fi
   [[ -z "${ACCOUNTDIR}" ]] && ACCOUNTDIR="${BASEDIR}/accounts"
   if [[ ! -e "${ACCOUNTDIR}/${CAHASH}" ]]; then
     OLDCAHASH="$(echo "${OLDCA}" | urlbase64)"
@@ -769,7 +773,7 @@ init_system() {
       fi
     fi
 
-     # Google special sauce
+    # Google special sauce
     if [[ "${CA}" = "${CA_GOOGLE}" ]]; then
       if [[ -z "${CONTACT_EMAIL}" ]] || [[ -z "${EAB_KID:-}" ]] || [[ -z "${EAB_HMAC_KEY:-}" ]]; then
           echo "Google requires contact email, EAB_KID and EAB_HMAC_KEY to be manually configured (see https://cloud.google.com/certificate-manager/docs/public-ca-tutorial)"
@@ -1153,7 +1157,7 @@ sign_csr() {
     if [[ "${altname}" =~ ^ip: ]]; then
       challenge_identifiers+="$(printf '{"type": "ip", "value": "%s"}, ' "${altname:3}")"
     else
-       challenge_identifiers+="$(printf '{"type": "dns", "value": "%s"}, ' "${altname}")"
+      challenge_identifiers+="$(printf '{"type": "dns", "value": "%s"}, ' "${altname}")"
     fi
     done
     challenge_identifiers="[${challenge_identifiers%, }]"
@@ -1901,8 +1905,8 @@ command_sign_domains() {
       ); do
         config_var="$(echo "${cfgline:1}" | cut -d'=' -f1)"
         config_value="$(echo "${cfgline:1}" | cut -d'=' -f2- | tr -d "'")"
-	# All settings that are allowed here should also be stored and
-	# restored in store_configvars() and reset_configvars()
+        # All settings that are allowed here should also be stored and
+        # restored in store_configvars() and reset_configvars()
         case "${config_var}" in
           KEY_ALGO|OCSP_MUST_STAPLE|OCSP_FETCH|OCSP_DAYS|PRIVATE_KEY_RENEW|PRIVATE_KEY_ROLLOVER|KEYSIZE|CHALLENGETYPE|HOOK|PREFERRED_CHAIN|WELLKNOWN|HOOK_CHAIN|OPENSSL_CNF|RENEW_DAYS|ACME_PROFILE|ORDER_TIMEOUT|VALIDATION_TIMEOUT|KEEP_GOING)
             echo "   + ${config_var} = ${config_value}"
@@ -1942,7 +1946,7 @@ command_sign_domains() {
 
       certnames="$("${OPENSSL}" x509 -in "${cert}" -text -noout | grep -E '(DNS|IP( Address*)):' | _sed 's/(DNS|IP( Address)*)://g' | tr -d ' ' | tr ',' '\n' | sort -u | tr '\n' ' ' | _sed 's/ $//')"
       givennames="$(echo "${domain}" "${morenames}"| tr ' ' '\n' | sort -u | tr '\n' ' ' | _sed 's/ip://g' | _sed 's/ $//' | _sed 's/^ //')"
- 
+
       if [[ "${certnames}" = "${givennames}" ]]; then
         echo " unchanged."
       else
@@ -2353,7 +2357,7 @@ main() {
           PARAM_DOMAIN="${1}"
         else
           PARAM_DOMAIN="${PARAM_DOMAIN} ${1}"
-         fi
+        fi
         ;;
 
       # PARAM_Usage: --ca url/preset
@@ -2544,5 +2548,3 @@ if [[ ! "${DEHYDRATED_NOOP:-}" = "NOOP" ]]; then
   # Run script
   main "${@:-}"
 fi
-
-# vi: expandtab sw=2 ts=2
