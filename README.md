@@ -16,7 +16,7 @@ This project defines a set of utility functions for the [Dehydrated](https://git
 * Supports both the HTTP-01, DNS-01, and TLS-ALPN-01 validation mechanisms
 * Supports wildcard certificates for DNS-01 and EAB providers
 * Supports OCSP and periodic revocation testing
-* Supports External Account Binding (EAB)
+* Supports External Account Binding (EAB), including multiple EAB accounts per ACME provider
 * Supports device certificate management
 * Supports SAN certificate renewal
 * Supports explicit proxy egress
@@ -126,6 +126,7 @@ Within the ```/shared/acme/config``` file are a number of additional client attr
 | OCSP_FETCH           | Fetch OCSP responses (default: no)                                                                                                                                                                                                                                              |
 | OCSP_DAYS            | OCSP refresh interval (default: 5 days)                                                                                                                                                                                                                                         |
 | EAB_KID/EAB_HMAC_KEY | Extended Account Binding (EAB) support                                                                                                                                                                                                                                          |
+| ACCOUNTDIR           | Folder that holds the ACME account(s) for this config (default: ```/shared/acme/accounts```). When ```EAB_KID``` is set and ```ACCOUNTDIR``` is not, ```/shared/acme/accounts/eab-<EAB_KID>``` is used automatically, giving each EAB its own account. Only set this to override that behavior. |
 | FULLCHAIN            | Set to true to install the complete certificate chain, or false to only install the leaf certificate (default: true)                                                                                                                                                            |
 | ZEROCYLE             | Set to preferred number of zeroization cycles for shredding created private keys (default: 3 cycles)                                                                                                                                                                            |
 | CREATEPROFILE        | Set to true to generate new client SSL profiles with new certs/keys (default: false)                                                                                                                                                                                            |
@@ -186,7 +187,7 @@ The ```f5acmehandler.sh``` utility script also supports a set of commandline opt
 |-------------------------------|--------------------------------------------------------------------------------------------------|
 | --force                       | Overrides the default certificate renewal threshold check (default 30 days)                     |
 | --domain [domain]             | Performs ACME renewal functions for a single specified domain. Can be combined with --force<br />Examples:<br />--domain www.foo.com<br />--domain www.bar.com --force      |
-| --listaccounts                | Lists the registered ACME provider accounts                                                      |
+| --listaccounts                | Lists the registered ACME provider accounts (including per-EAB account folders)                  |
 | --schedule [cron]             | Takes a cron string and installs this utility as a cron-scheduled process                        |
 | --testrevocation [domain]     | Attempt to performs an OCSP revocation check on an existing certificate (domain)
 | --uninstall                   | Deletes the cron scheduling                                                                      |
@@ -248,7 +249,7 @@ The f5acmehandler utility contains the following files and folders in the ```/sh
 
 | **File/Folder/Object**        | **Description**                                                                                                                    |
 |-------------------------------|------------------------------------------------------------------------------------------------------------------------------------|
-| /shared/acme/accounts/        | The Folder containing registration information (subfolders) for each ACME provider.                                                |
+| /shared/acme/accounts/        | The Folder containing registration information (subfolders) for each ACME provider. When EAB is used, each EAB key id has its own subfolder (```accounts/eab-<EAB_KID>/```).                                                |
 | /shared/acme/certs/           | The Folder for ephemeral certificate information (CSRs, certificates), cleared after each ACME renewal operation.                  |
 | /shared/acme/config           | A text file containing the client configuration. Multiple provider-specific config files may be created as needed.                 |
 | /shared/acme/config_reporting | A text file containing the smtp reporting configuration.                                                                           |
@@ -345,6 +346,36 @@ External Account Binding (EAB) "pre-authentication" is defined in the [ACME RFC]
 EAB_KID=kid-1
 EAB_HMAC_KEY=zWNDZM6eQGHWpSRTPal5eIUYFTu7EajVIoguysqZ9wG44nMEtx3MUAsUDkMTQ12W
 ```
+
+#### Multiple EAB accounts for the same ACME provider
+
+ACME accounts are stored per ACME provider (CA) URL. When several config files use the same provider with *different* EAB credentials (for example, one config file per customer), each EAB needs its own account at the CA. To support this, when ```EAB_KID``` is set in a config file (and ```ACCOUNTDIR``` is not), the account is stored in a separate folder per EAB key id:
+
+```bash
+/shared/acme/accounts/eab-<EAB_KID>/<encoded-provider-url>/
+```
+
+Example with one config file per customer, both using the same provider:
+
+```bash
+# /shared/acme/config_customer1
+EAB_KID=kid-1
+EAB_HMAC_KEY=<hmac-key-1>
+
+# /shared/acme/config_customer2
+EAB_KID=kid-2
+EAB_HMAC_KEY=<hmac-key-2>
+```
+
+```lua
+www.customer1.example := --ca https://acme.provider.example/directory --config /shared/acme/config_customer1
+www.customer2.example := --ca https://acme.provider.example/directory --config /shared/acme/config_customer2
+```
+
+Config files without an EAB continue to use ```/shared/acme/accounts/<encoded-provider-url>```. To use a different account folder, set ```ACCOUNTDIR``` explicitly in the config file (ex. ```ACCOUNTDIR="/shared/acme/accounts/customer1"```). Keep custom account folders under ```/shared/acme/accounts/``` so they are included in the HA iFile synchronization. The ```--listaccounts``` command line option lists the registered accounts, including the per-EAB account folders.
+
+> ***Note:*** Only the EAB key id (never the HMAC key) is used in the folder name. If you already use EAB, see the **Upgrading** section for moving an existing account folder.
+
 
 <br />
 
@@ -853,6 +884,7 @@ If upgrading from a previous version of this utility, follow the below instructi
     * Create a ```bin``` folder under /shared/acme, copy a project local version of dehydrated to this folder, and delete the version in the root folder.
     * Create a ```dnsapi``` folder under /shared/acme. This folder will be empty by default. To use dns-01 validation, create your DNS API script in this folder. More information on dns-01 usage in the "Working with ACMEv2 DNS-01 validation" section.
     * All other folders (accounts, certs, chains) will remain intact through the upgrade.
+* **If you use External Account Binding (EAB)**: account folders are now separated per EAB key id (```/shared/acme/accounts/eab-<EAB_KID>/```). Before the first run after upgrading, move your existing account folder into the new location (ex. ```mkdir -p /shared/acme/accounts/eab-kid-1 && mv /shared/acme/accounts/<encoded-provider-url> /shared/acme/accounts/eab-kid-1/```). Otherwise a new registration with the same EAB is attempted, which many ACME providers reject because an EAB credential can only be used once. If several customers shared the same EAB account until now, only the customer whose EAB was used for the registration should keep the existing account folder. In an HA environment, verify on both peers after the first run that the new account folder exists.
 
 Perform the above upgrade steps on both BIG-IP peers in an HA environment, then issue an initial fetch from the command line of the active peer:
 
@@ -909,7 +941,7 @@ The ```f5acmehandler.sh``` utility provides the following error messages:
 Below are a common set of steps for troubleshooting utility operations:
 
 - Use the ```--verbose``` option on the command line to output debug messaging. This will most often display any issues during the ACME renewal process.
-- If verbose logging indicates a registration issue with a provider, delete the respective provider subfolder under the /shared/acme/accounts folder. The registered providers can be listed using the ```--listaccounts``` command line option. The utility will attempt to re-register to the provider on next run.
+- If verbose logging indicates a registration issue with a provider, delete the respective provider subfolder under the /shared/acme/accounts folder. The registered providers can be listed using the ```--listaccounts``` command line option. The utility will attempt to re-register to the provider on next run. When EAB is used, the account is stored in the per-EAB subfolder (```/shared/acme/accounts/eab-<EAB_KID>/```). Many ACME providers only allow an EAB credential to be used once, so the EAB credential may need to be reset at the provider before re-registering.
 - Use the ```--domain```, ```--force```, and ```--verbose``` command line options to test against a single provider for easier troubleshooting. It may also be beneficial to stand up one of the local ACME services (via Docker-Compose) to test general functionality if the real ACME providers inforce connection limits.
 
 <br />
@@ -1161,6 +1193,17 @@ Special thanks to:
 * Merged PR updates from: [PR 46: feat: add PARENT_CLIENTSSL_PROFILE option](https://github.com/f5devcentral/kojot-acme/pull/46)
 * Merged PR updates from: [PR 47: fix: security hardening of install, handler and hook scripts](https://github.com/f5devcentral/kojot-acme/pull/47)
 * Merged PR updates from: [PR 48: feat: add optional --offline mode to install.sh](https://github.com/f5devcentral/kojot-acme/pull/48)
+
+</details>
+
+<details>
+<summary><b>Updates: 2026 December 17</b></summary>
+
+* [Issue 49: Multiple EAB accounts on the same ACME provider share a single account](https://github.com/f5devcentral/kojot-acme/issues/49)
+    - The Dehydrated client now stores the ACME account in a separate ```accounts/eab-<EAB_KID>``` folder when ```EAB_KID``` is set (unless ```ACCOUNTDIR``` is set explicitly), so that each EAB gets its own account at the ACME provider.
+    - ```f5acmehandler.sh``` takes ```ACCOUNTDIR``` / ```EAB_KID``` from the config file into account when checking if a provider is registered.
+    - ```--listaccounts``` lists accounts in per-EAB subfolders.
+    - **NOTE**: To get this fix you must update both ```f5acmehandler.sh``` and the Dehydrated script in the bin folder. Existing EAB users must move their account folder, see the **Upgrading** section.
 
 </details>
 

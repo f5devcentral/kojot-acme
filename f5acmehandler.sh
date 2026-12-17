@@ -4,8 +4,8 @@
 ## Maintainer: kevin-at-f5-dot-com
 ## Version: 20261118-1
 ## Description: Wrapper utility script for Dehydrated ACME client
-## 
-## Configuration and installation: 
+##
+## Configuration and installation:
 ##    - Install: curl -s https://raw.githubusercontent.com/kevingstewart/f5acmehandler-bash/main/install.sh | bash
 ##    - Update global config data group (dg_acme_config) - [domain] := --ca [acme-provider-url] [--config [config-path]]
 ##        www.foo.com := --ca https://acme-v02.api.letsencrypt.org/directory
@@ -103,7 +103,7 @@ export -f f5_process_errors
 f5_process_dehydrated() {
    # ./bin/dehydrated "${@:-}"
    # cmd="${@:-}"
-   
+
    local IFS=' '
    local dehcmd="$*"
    echo "first dehcmd: ${dehcmd}"
@@ -119,9 +119,9 @@ f5_process_dehydrated() {
    ## Split string into array and run Dehydrated request
    read -ra cmd_array <<< "$dehcmd"
    ${ACMEDIR}/bin/dehydrated "${cmd_array[@]}"
-   
+
    # if [[ ! "${@:-}" =~ "--config " ]]
-   # then 
+   # then
    #    # ${ACMEDIR}/bin/dehydrated "${@:-}" --config /shared/acme/config
    # else
    #    # ${ACMEDIR}/bin/dehydrated "${@:-}"
@@ -140,7 +140,7 @@ f5_process_report() {
       if [[ "$ENABLE_REPORTING" == "true" ]]
       then
          echo -e "From: ${REPORT_FROM}\nSubject: ${REPORT_SUBJECT}\n\n$(echo -e $(cat ${TMPREPORT}))" | /usr/sbin/ssmtp -C "${ACMEDIR}/config_reporting" "${REPORT_TO}"
-      fi   
+      fi
    fi
    # echo -e $(cat ${TMPREPORT})
 }
@@ -155,7 +155,7 @@ f5_process_base64_decode() {
 ## Function: process_config_file --> source values from the default or a defined config file
 f5_process_config_file() {
    local COMMAND="${1}"
-      
+
    ## Set default values
    THRESHOLD=30
    ALWAYS_GENERATE_KEY=false
@@ -174,12 +174,12 @@ f5_process_config_file() {
 
       ## Test if WELLKNOWN entry are included in file, add if missing
       if ! grep -q "WELLKNOWN=" "${ACMEDIR}/config"
-      then 
+      then
          echo "WELLKNOWN=\"/tmp/wellknown\"" >> "${ACMEDIR}/config"
       fi
       ## Test if HOOK entry are included in file, add if missing
       if ! grep -q "HOOK=" "${ACMEDIR}/config"
-      then 
+      then
          echo "HOOK=\"\${BASEDIR}/f5hook.sh\"" >> "${ACMEDIR}/config"
       fi
    else
@@ -196,12 +196,12 @@ f5_process_config_file() {
 
       ## Test if WELLKNOWN entry are included in file, add if missing
       if ! grep -q "WELLKNOWN=" "${THIS_COMMAND_CONFIG}"
-      then 
+      then
          echo "WELLKNOWN=\"/tmp/wellknown\"" >> "${THIS_COMMAND_CONFIG}"
       fi
       ## Test if HOOK entry are included in file, add if missing
       if ! grep -q "HOOK=" "${THIS_COMMAND_CONFIG}"
-      then 
+      then
          echo "HOOK=\"\${BASEDIR}/f5hook.sh\"" >> "${THIS_COMMAND_CONFIG}"
       fi
    fi
@@ -209,7 +209,7 @@ f5_process_config_file() {
 
 
 ## Function: (handler) generate_new_cert_key
-## This function triggers the ACME client directly, which then calls the configured hook script to assist 
+## This function triggers the ACME client directly, which then calls the configured hook script to assist
 ## in auto-generating a new certificate and private key. The hook script then installs the cert/key if not
 ## present, or updates the existing cert/key via TMSH transaction.
 f5_generate_new_cert_key() {
@@ -221,7 +221,7 @@ f5_generate_new_cert_key() {
    ## --alias is passed to the hook script through ${COMMAND}
    ##### cmd="${ACMEDIR}/dehydrated ${STANDARD_OPTIONS} -t ${ACME_METHOD} -c -g -d ${DOMAIN} $(echo ${COMMAND} | tr -d '"')"
    cmd="f5_process_dehydrated ${STANDARD_OPTIONS} -t ${ACME_METHOD} -c -g -d ${DOMAIN} $(echo ${COMMAND} | tr -d '"')"
-   
+
    f5_process_errors "DEBUG (handler: ACME client command):\n$cmd\n"
    do=$(REPORT=${REPORT} eval $cmd 2>&1 | cat | sed 's/^/    /')
    f5_process_errors "DEBUG (handler: ACME client output):\n$do\n"
@@ -278,7 +278,7 @@ f5_generate_cert_from_csr() {
    fi
    # tmsh create sys crypto csr ${ALIAS} common-name ${DOMAIN} subject-alternative-name "${certsan}" key ${ALIAS}
    tmsh create sys crypto csr "${ALIAS}" common-name "${DOMAIN}" subject-alternative-name "${certsan}" key "${ALIAS}"
-   
+
    ## Dump csr to cert.csr in DOMAIN subfolder
    # mkdir -p ${ACMEDIR}/certs/${ALIAS} 2>&1
    # tmsh list sys crypto csr ${ALIAS} |sed -n '/-----BEGIN CERTIFICATE REQUEST-----/,/-----END CERTIFICATE REQUEST-----/p' > ${ACMEDIR}/certs/${ALIAS}/cert.csr
@@ -340,7 +340,7 @@ f5_process_handler_config() {
    ## Split input line into {DOMAIN} and {COMMAND} variables.
    IFS="=" read -r DOMAIN COMMAND <<< $1
    f5_process_errors "DEBUG START for ($DOMAIN) ==================>\n"
-   
+
    ## Pull values from default or defined config file
    f5_process_config_file "$COMMAND"
 
@@ -366,7 +366,7 @@ f5_process_handler_config() {
    then
       f5_process_errors "PANIC: Configuration entry ($DOMAIN) is incorrect. Skipping.\n"
       echo "    PANIC: Configuration entry ($DOMAIN) is incorrect. Skipping." >> ${REPORT}
-      continue 
+      continue
    fi
 
    ## Validation check: Does the config entry include a "--alias" option?
@@ -423,7 +423,7 @@ f5_process_handler_config() {
    then
       f5_process_errors "PANIC: Configuration entry for ($DOMAIN) must include a \"--ca\" option. Skipping.\n"
       echo "    PANIC: Configuration entry for ($DOMAIN) must include a \"--ca\" option. Skipping." >> ${REPORT}
-      continue 
+      continue
    fi
 
    ## Validation check: Defined provider should be registered
@@ -435,7 +435,7 @@ f5_process_handler_config() {
       ## Extract --ca and --config values
       COMMAND_CA=$(echo "$COMMAND" | sed -E 's/.*(--ca+\s[^[:space:]]+).*/\1/g;s/"//g')
       if [[ "$COMMAND" =~ "--config " ]]; then COMMAND_CONFIG=$(echo "$COMMAND" | sed -E 's/.*(--config+\s[^[:space:]]+).*/\1/g;s/"//g'); else COMMAND_CONFIG=""; fi
-      
+
       ## Handling registration
       ##### cmd="${ACMEDIR}/dehydrated --register --accept-terms ${COMMAND_CA} ${COMMAND_CONFIG}"
       cmd="f5_process_dehydrated --register --accept-terms ${COMMAND_CA} ${COMMAND_CONFIG}"
@@ -462,7 +462,7 @@ f5_process_handler_config() {
          echo "    ALWAYS_GENERATE_KEY is true and certificate does not exist. Generating a new cert and key." >> ${REPORT}
          HASCHANGED="true"
          f5_generate_new_cert_key "$DOMAIN" "$COMMAND" "$ALIAS"
-      
+
       elif [[ "$certexists" == "true" && "$CHECK_REVOCATION" == "true" && "$(f5_process_revocation_check "${ALIAS}")" == "revoked" ]]
       then
          ## Certificate exists, but CHECK_REVOCATION is enabled and certificate is revoked
@@ -470,7 +470,7 @@ f5_process_handler_config() {
          echo "    ALWAYS_GENERATE_KEY is true, certificate exists, CHECK_REVOCATION is on, and revocation check found (${DOMAIN}) is revoked -- Fetching new certificate and key." >> ${REPORT}
          HASCHANGED="true"
          f5_generate_new_cert_key "$DOMAIN" "$COMMAND" "$ALIAS"
-      
+
       else
          ## Certificate exists and is not expired. Check for FORCERENEW and collect today's date and certificate expiration date
          if [[ ! "${FORCERENEW}" == "yes" ]]
@@ -498,7 +498,7 @@ f5_process_handler_config() {
             echo "    ALWAYS_GENERATE_KEY is true, certificate exists, and bypassing renewal process for ${DOMAIN} - Certificate within threshold" >> ${REPORT}
          fi
       fi
-   
+
    else
       ## If ALWAYS_GENERATE_KEYS is false, call the f5_generate_cert_from_csr function
       if [[ "$certexists" == "false" ]]
@@ -509,7 +509,7 @@ f5_process_handler_config() {
          HASCHANGED="true"
          #f5_generate_cert_from_csr "$DOMAIN" "$COMMAND" "$ALIAS"
          f5_generate_new_cert_key "$DOMAIN" "$COMMAND" "$ALIAS"
-      
+
       elif [[ "$certexists" == "true" && "$CHECK_REVOCATION" == "true" && "$(f5_process_revocation_check "${DOMAIN}")" == "revoked" ]]
       then
          ## Certificate exists, but CHECK_REVOCATION is enabled and certificate is revoked
@@ -517,7 +517,7 @@ f5_process_handler_config() {
          echo "    ALWAYS_GENERATE_KEY is false, certificate exists, CHECK_REVOCATION is on, and revocation check found (${DOMAIN}) is revoked -- Fetching new certificate." >> ${REPORT}
          HASCHANGED="true"
          f5_generate_cert_from_csr "$DOMAIN" "$COMMAND" "$ALIAS"
-      
+
       else
          ## Certificate exists and is not expired. Check for FORCERENEW and collect today's date and certificate expiration date
          if [[ ! "${FORCERENEW}" == "yes" ]]
@@ -552,8 +552,17 @@ f5_process_handler_config() {
 ## Function: process_check_registered --> tests for local registration
 f5_process_check_registered() {
    local INCOMMAND="${1}"
+   local ACCTROOT="${ACMEDIR}/accounts"
+   if [[ "$INCOMMAND" =~ --config[[:space:]]+([^[:space:]\"]+) && -f "${BASH_REMATCH[1]}" ]]; then
+      local _a
+      _a=$(unset ACCOUNTDIR EAB_KID; . "${BASH_REMATCH[1]}" >/dev/null 2>&1
+         if [[ -n "${ACCOUNTDIR:-}" ]]; then echo "${ACCOUNTDIR}"
+         elif [[ -n "${EAB_KID:-}" ]]; then echo "${ACMEDIR}/accounts/eab-${EAB_KID//[^a-zA-Z0-9._-]/_}"
+         fi)
+      [[ -n "$_a" ]] && ACCTROOT="$_a"
+   fi
    account=$(echo "$INCOMMAND" | sed -E 's/.*(--ca+\s[^[:space:]]+).*/\1/g;s/"//g;s/--ca //g' | base64 | sed -E 's/=//g')
-   if [[ -d "${ACMEDIR}/accounts/${account}" ]]
+   if [[ -d "${ACCTROOT}/${account}" ]]
    then
       echo "found"
    else
@@ -568,7 +577,7 @@ f5_process_get_configs() {
    ISHA=$(tmsh show cm sync-status | grep Standalone | wc -l)
    if [[ "${ISHA}" = "0" || "${SAVECONFIG}" == "yes" ]]
    then
-      ## ACCOUNTS STATE DATA 
+      ## ACCOUNTS STATE DATA
       ## Test if the iFile exists (f5_acme_state) and pull into local folder if it does
       ifileexists=true && [[ "$(tmsh list sys file ifile f5_acme_account_state 2>&1)" =~ "was not found" ]] && ifileexists=false
       if ($ifileexists)
@@ -576,8 +585,8 @@ f5_process_get_configs() {
          # cat $(tmsh list sys file ifile f5_acme_account_state -hidden | grep cache-path | sed -E 's/^\s+cache-path\s//') | base64 -d | tar xz
          _ifile_data=$(cat $(tmsh list sys file ifile f5_acme_account_state -hidden | grep cache-path | sed -E 's/^\s+cache-path\s//'))
          if echo "$_ifile_data" | base64 -d | tar tz | grep -qE '(^|/)\.\.(/|$)'; then
-             f5_process_errors "PANIC: Malicious path detected in account state archive"
-             return 1
+            f5_process_errors "PANIC: Malicious path detected in account state archive"
+            return 1
          fi
          echo "$_ifile_data" | base64 -d | tar xz
          ACCTSTATEEXISTS="yes"
@@ -587,7 +596,7 @@ f5_process_get_configs() {
          f5_process_errors "DEBUG No iFile central account store found - New state data will need to be created locally\n"
       fi
 
-      ## DNSAPI STATE DATA 
+      ## DNSAPI STATE DATA
       ## Test if the iFile exists (f5_acme_state) and pull into local folder if it does
       ifileexists=true && [[ "$(tmsh list sys file ifile f5_acme_dnsapi_state 2>&1)" =~ "was not found" ]] && ifileexists=false
       if ($ifileexists)
@@ -595,8 +604,8 @@ f5_process_get_configs() {
          # cat $(tmsh list sys file ifile f5_acme_dnsapi_state -hidden | grep cache-path | sed -E 's/^\s+cache-path\s//') | base64 -d | tar xz
          _ifile_data=$(cat $(tmsh list sys file ifile f5_acme_dnsapi_state -hidden | grep cache-path | sed -E 's/^\s+cache-path\s//'))
          if echo "$_ifile_data" | base64 -d | tar tz | grep -qE '(^|/)\.\.(/|$)'; then
-             f5_process_errors "PANIC: Malicious path detected in dnsapi state archive"
-             return 1
+            f5_process_errors "PANIC: Malicious path detected in dnsapi state archive"
+            return 1
          fi
          echo "$_ifile_data" | base64 -d | tar xz
          DNSAPISTATEEXISTS="yes"
@@ -605,12 +614,12 @@ f5_process_get_configs() {
          DNSAPISTATEEXISTS="no"
          f5_process_errors "DEBUG No iFile central dnsapi store found - New state data will need to be created locally\n"
       fi
-      
+
       ## Generate checksum on accounts state file (accounts folder)
       # STARTSUM=$(find -type f \( -path "./accounts/*" -o -name "config*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
       # ACCTSTARTSUM=$(find -type f \( -path "./accounts/*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
       ACCTSTARTSUM=$(find "${ACMEDIR}/accounts" -type f \( -path "*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
-      
+
       ## Generate checksum on config state files (config* files)
       # CONFSTARTSUM=$(find -type f \( -name "config*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
       CONFSTARTSUM=$(find "${ACMEDIR}" -type f \( -name "config*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
@@ -621,7 +630,7 @@ f5_process_get_configs() {
       DNSAPISTARTSUM=$(find "${ACMEDIR}/dnsapi" -type f \( -path "*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
 
 
-      ## CONFIGS STATE DATA 
+      ## CONFIGS STATE DATA
       ## Process config files only if --save is specified
       if [[ "${LOCALCONFIG}" == "yes" ]]
       then
@@ -636,8 +645,8 @@ f5_process_get_configs() {
             # cat $(tmsh list sys file ifile f5_acme_config_state -hidden | grep cache-path | sed -E 's/^\s+cache-path\s//') | base64 -d | tar xz
             _ifile_data=$(cat $(tmsh list sys file ifile f5_acme_config_state -hidden | grep cache-path | sed -E 's/^\s+cache-path\s//'))
             if echo "$_ifile_data" | base64 -d | tar tz | grep -qE '(^|/)\.\.(/|$)'; then
-                f5_process_errors "PANIC: Malicious path detected in config state archive"
-                return 1
+               f5_process_errors "PANIC: Malicious path detected in config state archive"
+               return 1
             fi
             echo "$_ifile_data" | base64 -d | tar xz
             CONFSTATEEXISTS="yes"
@@ -656,7 +665,7 @@ f5_process_put_configs() {
    ## Only run this on HA systems
    if [[ "${ISHA}" = "0" || "${SAVECONFIG}" == "yes" ]]
    then
-      ## ACCOUNTS STATE DATA 
+      ## ACCOUNTS STATE DATA
       ## Generate checksum on state files (accounts folder)
       # ENDSUM=$(find -type f \( -path "./accounts/*" -o -name "config*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
       # ACCTENDSUM=$(find -type f \( -path "./accounts/*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
@@ -695,7 +704,7 @@ f5_process_put_configs() {
             ## iFile doesn't exist - create iFile and delete local file
             tmsh create sys file ifile f5_acme_account_state source-path "file://${ACMEDIR}/accounts.b64"
             rm -f accounts.b64
-         fi 
+         fi
       else
          f5_process_errors "DEBUG START/END account checksums detects no changes - not pushing account state data to iFile central store\n"
       fi
@@ -763,7 +772,7 @@ f5_process_put_configs() {
             ## iFile doesn't exist - create iFile and delete local file
             tmsh create sys file ifile f5_acme_dnsapi_state source-path "file://${ACMEDIR}/dnsapi.b64"
             rm -f dnsapi.b64
-         fi 
+         fi
       else
          f5_process_errors "DEBUG START/END dnsapi checksums detects no changes - not pushing dnsapi state data to iFile central store\n"
       fi
@@ -788,7 +797,7 @@ f5_process_revocation_check() {
       
       ## Perform revocation check
       revstate=$(openssl ocsp -issuer <(echo "$CHAIN") -cert <(echo "$CERT") -url "${OCSPURL}" -header "HOST" "${OCSPHOST}" -noverify)
-      
+
       ## Test for "revoked" in response
       if [[ "$revstate" =~ "revoked" ]]
       then
@@ -804,17 +813,46 @@ f5_process_revocation_check() {
 }
 
 
-## Function: process_listaccounts --> loop through the accounts folder and print the encoded and decoded values for each registered account
-f5_process_listaccounts() {
-   printf "\nThe following ACME providers are registered:\n\n"
-   for acct in ${ACMEDIR}/accounts/*
-   do
-      acct_tmp=$(echo $acct | sed -E 's/.*\/accounts\///')
-      printf "   PROVIDER: $(f5_process_base64_decode $acct_tmp)\n"
-      printf "   LOCATION: ${ACMEDIR}/accounts/$acct_tmp\n\n"
-   done
+## Function: process_is_account_dir --> true if the folder is a dehydrated provider account folder
+f5_process_is_account_dir() {
+   [[ -f "${1}/account_key.pem" || -f "${1}/registration_info.json" ]]
 }
 
+## Function: process_print_account --> print provider URL, optional account group and location for one account folder
+f5_process_print_account() {
+   local dir="${1}" group="${2:-}" enc provider
+   enc=$(basename "$dir")
+   ## dehydrated uses url-safe base64 (-_ instead of +/) for the folder name
+   provider=$(f5_process_base64_decode "$(echo "$enc" | tr '_-' '/+')" 2>/dev/null | tr -d '\n')
+   [[ -z "$provider" ]] && provider="(unable to decode: ${enc})"
+   printf "   PROVIDER: %s\n" "$provider"
+   [[ -n "$group" ]] && printf "   ACCOUNT:  %s\n" "$group"
+   printf "   LOCATION: %s\n\n" "$dir"
+}
+
+## Function: process_listaccounts --> list registered ACME providers (default accounts folder and per-config ACCOUNTDIR subfolders)
+f5_process_listaccounts() {
+   printf "\nThe following ACME providers are registered:\n\n"
+   local root="${ACMEDIR}/accounts" dir sub
+   for dir in "${root}"/*/
+   do
+      dir="${dir%/}"
+      [[ -d "$dir" ]] || continue
+      if f5_process_is_account_dir "$dir"
+      then
+         ## Default layout: accounts/<encoded-ca>
+         f5_process_print_account "$dir"
+      else
+         ## Per-config layout: accounts/<name>/<encoded-ca>
+         for sub in "$dir"/*/
+         do
+            sub="${sub%/}"
+            [[ -d "$sub" ]] && f5_process_is_account_dir "$sub" && f5_process_print_account "$sub" "$(basename "$dir")"
+         done
+      fi
+   done
+   return 0
+}
 
 ## Function: process_schedule --> accept a cron string value and create a crontab entry for this utility
 f5_process_schedule() {
@@ -834,8 +872,8 @@ f5_process_schedule() {
       ## Reject shell metacharacters in cron string
       local _cron_bad_chars='[;&|$`()>]'
       if [[ "$CRON" =~ $_cron_bad_chars ]]; then
-          printf "\nERROR: Cron string contains disallowed characters. No schedule applied.\n\n"
-          return 1
+         printf "\nERROR: Cron string contains disallowed characters. No schedule applied.\n\n"
+         return 1
       fi
 
       # ## Write entry to bottom of the file
@@ -873,7 +911,7 @@ f5_process_handler_main() {
 
       ## Create wellknown folder
       mkdir -p /tmp/wellknown > /dev/null 2>&1
-      
+
       ## Read from the config data group and loop through keys:values
       # config=true && [[ "$(tmsh list ltm data-group internal ${DGCONFIG} 2>&1)" =~ "was not found" ]] && config=false
       # if ($config)
@@ -913,27 +951,27 @@ f5_process_handler_main() {
 ## Function: command_help --> display help information in stdout
 ## Usage: --help
 f5_command_help() {
-  printf "\nUsage: %s [--help]\n"
-  printf "Usage: %s [--force] [--domain <domain>]\n"
-  printf "Usage: %s [--listaccounts]\n"
-  printf "Usage: %s [--schedule <cron>]\n"
-  printf "Usage: %s [--testrevocation <domain>]\n"
-  printf "Usage: %s [--uninstall]\n"
-  printf "Usage: %s [--local]\n"
-  printf "Usage: %s [--save]\n"
-  printf "Usage: %s [--verbose]\n\n"
-  printf "Default (no arguments): renewal operations\n"
-  printf -- "\nParameters:\n"
-  printf " --help:\t\t\tPrint this help information\n"
-  printf " --force:\t\t\tForce renewal (override data checks)\n"
-  printf " --domain <domain>:\t\tRenew a single domain (ex. --domain www.f5labs.com)\n"
-  printf " --listaccounts:\t\tPrint a list of all registered ACME providers\n"
-  printf " --schedule <cron>:\t\tInstall/update the scheduler. See REPO for scheduling instructions\n"
-  printf " --testrevocation <domain>:\tAttempt to performs an OCSP revocation check on an existing certificate (domain)\n"
-  printf " --uninstall:\t\t\tUninstall the scheduler\n"
-  printf " --local:\t\t\tForce use of local config in an HA environment\n"
-  printf " --save:\t\t\tForce aave of local config to iFiles in non-HA environment\n"
-  printf " --verbose:\t\t\tDump verbose output to stdout\n\n\n"
+   printf "\nUsage: %s [--help]\n"
+   printf "Usage: %s [--force] [--domain <domain>]\n"
+   printf "Usage: %s [--listaccounts]\n"
+   printf "Usage: %s [--schedule <cron>]\n"
+   printf "Usage: %s [--testrevocation <domain>]\n"
+   printf "Usage: %s [--uninstall]\n"
+   printf "Usage: %s [--local]\n"
+   printf "Usage: %s [--save]\n"
+   printf "Usage: %s [--verbose]\n\n"
+   printf "Default (no arguments): renewal operations\n"
+   printf -- "\nParameters:\n"
+   printf " --help:\t\t\tPrint this help information\n"
+   printf " --force:\t\t\tForce renewal (override data checks)\n"
+   printf " --domain <domain>:\t\tRenew a single domain (ex. --domain www.f5labs.com)\n"
+   printf " --listaccounts:\t\tPrint a list of all registered ACME providers\n"
+   printf " --schedule <cron>:\t\tInstall/update the scheduler. See REPO for scheduling instructions\n"
+   printf " --testrevocation <domain>:\tAttempt to performs an OCSP revocation check on an existing certificate (domain)\n"
+   printf " --uninstall:\t\t\tUninstall the scheduler\n"
+   printf " --local:\t\t\tForce use of local config in an HA environment\n"
+   printf " --save:\t\t\tForce aave of local config to iFiles in non-HA environment\n"
+   printf " --verbose:\t\t\tDump verbose output to stdout\n\n\n"
 }
 
 
@@ -946,79 +984,79 @@ f5_main() {
    while (( ${#} )); do
       case "${1}" in
          --help)
-           f5_command_help >&2
-           exit 0
-           ;;
+            f5_command_help >&2
+            exit 0
+            ;;
 
          --listaccounts)
-           f5_process_listaccounts
-           exit 0
-           ;;
+            f5_process_listaccounts
+            exit 0
+            ;;
 
          --schedule)
-           shift 1
-           if [[ -z "${1:-}" ]]; then
-             printf "\nThe specified command requires an additional parameter. Please see --help:" >&2
-             echo >&2
-             f5_command_help >&2
-             exit 1
-           fi
-           f5_process_schedule "${1}"
-           exit 0
-           ;;
+            shift 1
+            if [[ -z "${1:-}" ]]; then
+               printf "\nThe specified command requires an additional parameter. Please see --help:" >&2
+               echo >&2
+               f5_command_help >&2
+               exit 1
+            fi
+            f5_process_schedule "${1}"
+            exit 0
+            ;;
 
          --uninstall)
-           f5_process_uninstall
-           exit 0
-           ;;
+            f5_process_uninstall
+            exit 0
+            ;;
 
          --testrevocation)
-           shift 1
-           if [[ -z "${1:-}" ]]; then
-             printf "\nThe specified command requires an additional parameter. Please see --help:" >&2
-             echo >&2
-             f5_command_help >&2
-             exit 1
-           fi
-           f5_process_revocation_check "${1}"
-           exit 0
-           ;;
+            shift 1
+            if [[ -z "${1:-}" ]]; then
+               printf "\nThe specified command requires an additional parameter. Please see --help:" >&2
+               echo >&2
+               f5_command_help >&2
+               exit 1
+            fi
+            f5_process_revocation_check "${1}"
+            exit 0
+            ;;
 
          --force)
-           echo "  Command Line Option Specified: --force" >> ${REPORT}
-           FORCERENEW="yes"
-           ;;
+            echo "  Command Line Option Specified: --force" >> ${REPORT}
+            FORCERENEW="yes"
+            ;;
 
          --save)
-           echo "  Command Line Option Specified: --save" >> ${REPORT} 
-           SAVECONFIG="yes"
-           ;;
+            echo "  Command Line Option Specified: --save" >> ${REPORT}
+            SAVECONFIG="yes"
+            ;;
 
          --local)
-           echo "  Command Line Option Specified: --local" >> ${REPORT} 
-           LOCALCONFIG="yes"
-           ;;
+            echo "  Command Line Option Specified: --local" >> ${REPORT}
+            LOCALCONFIG="yes"
+            ;;
 
          --verbose)
-           echo "  Command Line Option Specified: --verbose" >> ${REPORT}
-           export VERBOSE="yes"
-           ;;
+            echo "  Command Line Option Specified: --verbose" >> ${REPORT}
+            export VERBOSE="yes"
+            ;;
 
          --domain)
-           shift 1
-           if [[ -z "${1:-}" ]]; then
-             printf "\nThe specified command requires additional an parameter. Please see --help:" >&2
-             echo >&2
-             f5_command_help >&2
-             exit 1
-           fi
-           echo "  Command Line Option Specified: --domain ${1}" >> ${REPORT}
-           SINGLEDOMAIN="${1}"
-           ;;
+            shift 1
+            if [[ -z "${1:-}" ]]; then
+               printf "\nThe specified command requires additional an parameter. Please see --help:" >&2
+               echo >&2
+               f5_command_help >&2
+               exit 1
+            fi
+            echo "  Command Line Option Specified: --domain ${1}" >> ${REPORT}
+            SINGLEDOMAIN="${1}"
+            ;;
 
          *)
-           f5_process_errors "DEBUG (handler function: main)\n   Launching default renew operations\n"
-           ;;
+            f5_process_errors "DEBUG (handler function: main)\n   Launching default renew operations\n"
+            ;;
       esac
    shift 1
    done
@@ -1032,6 +1070,7 @@ f5_main() {
 REPORT=$(umask 077 && mktemp)
 echo "ACMEv2 Renewal Report: $(date)\n\n" > ${REPORT}
 f5_main "${@:-}"
+
 
 
 
