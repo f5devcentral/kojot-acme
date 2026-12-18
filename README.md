@@ -108,8 +108,11 @@ Within the ```/shared/acme/config``` file are a number of additional client attr
 | CONTACT_EMAIL        | Defines the registration account name and must be unique per provider requirements                                                                                                                                                                                              |
 | OCSP_MUST_STAPLE     | Option to add CSR-flag indicating OCSP stapling to be mandatory (default: no)                                                                                                                                                                                                   |
 | THRESHOLD            | Threshold in days when a certificate must be renewed (default: 30 days)                                                                                                                                                                                                         |
-| VALIDATION_TIMEOUT   | Amount of seconds to wait for domain validation processing until erroring out (default: 0 => no timeout)                                                                                                                                                                        |
-| ORDER_TIMEOUT        | Amount of seconds to wait for processing of order until erroring out (default: 0 => no timeout)                                                                                                                                                                                 |
+| VALIDATION_TIMEOUT   | Amount of seconds to wait for domain validation processing until erroring out (default: 120; 0 is replaced by 120, the handler never waits forever)                                                                                                                             |
+| ORDER_TIMEOUT        | Amount of seconds to wait for processing of order until erroring out (default: 120; 0 is replaced by 120, the handler never waits forever)                                                                                                                                      |
+| START_JITTER_MAX     | Max random start delay (seconds) for scheduled runs, so devices do not start in the same second. Not applied to interactive or `--domain` runs. 0 disables (default: 60)                                                                                                       |
+| BATCH_SIZE / BATCH_PAUSE | Pause `BATCH_PAUSE` seconds after every `BATCH_SIZE` renewals so mcpd/restjavad can recover. `BATCH_SIZE=0` disables (default: 10 / 30)                                                                                                                                     |
+| MAX_RENEWALS_PER_RUN | Max renewals started per run; the rest is picked up by the next scheduled run. 0 = unlimited (default: 0)                                                                                                                                                                       |
 | ACME_METHOD          | Defines the ACMEv2 validation method to use (http-01, or dns-01) (default: http-01)                                                                                                                                                                                             |
 | DNS_2_PHASE          | When using dns-01 validation, enabled manual 2 phase validation (create DNS entry manually, clean DNS entry manually)                                                                                                                                                           |
 | DNS_DELAY            | When using dns-01 validation, defines the delay between deploying the DNS validation, and cleaning up the DNS entry (allows additional time for slow changes)                                                                                                                   |
@@ -119,6 +122,8 @@ Within the ```/shared/acme/config``` file are a number of additional client attr
 | ALWAYS_GENERATE_KEY  | Set to true to always generate a private key. Otherwise a CSR is created from an existing key to support HSM/FIPS environments (default: false)                                                                                                                                 |
 | CHECK_REVOCATION     | Set to true to attempt OCSP revocation check on existing certificates (default: false)                                                                                                                                                                                          |
 | ERRORLOG             | Set to true to generate error logging (default: true)                                                                                                                                                                                                                           |
+| INFOLOG             | Set to true to log INFO lines (run start, progress after every batch, run summary) to the log file (default: true) |
+| REPORT_FILE         | Path to write the report of the latest run to (overwritten each run, mode 600; independent of e-mail reporting). Empty disables (default: empty) |
 | DEBUGLOG             | Set to true to generate debug logging (default: false)                                                                                                                                                                                                                          |
 | SYSLOG               | Set to a Syslog facility and severity level if Syslog is required for log events (ex. local0.err). Leave empty to disable Syslog.                                                                                                                                               |
 | DEVICEHOOK           | Set to the name of a local Bash script to be used to copy a certificate and key to a control plane location. Used to support ACME renewal for device certificates. Example: DEVICEHOOK="/shared/acme/f5devicehook.sh"                                                           |
@@ -186,6 +191,7 @@ The ```f5acmehandler.sh``` utility script also supports a set of commandline opt
 |-------------------------------|--------------------------------------------------------------------------------------------------|
 | --force                       | Overrides the default certificate renewal threshold check (default 30 days)                     |
 | --domain [domain]             | Performs ACME renewal functions for a single specified domain. Can be combined with --force<br />Examples:<br />--domain www.foo.com<br />--domain www.bar.com --force      |
+| --dryrun                      | Read-only summary (expiry distribution, missing/expired/due certificates, planned work); no ACME calls or changes. Combine with --domain or --force |
 | --listaccounts                | Lists the registered ACME provider accounts                                                      |
 | --schedule [cron]             | Takes a cron string and installs this utility as a cron-scheduled process                        |
 | --testrevocation [domain]     | Attempt to performs an OCSP revocation check on an existing certificate (domain)
@@ -805,7 +811,18 @@ Working with BIG-IQ primarily involves "Script Management", and can broken down 
 <details>
 <summary><b>Reporting</b></summary>
 
-<br />
+#### Log lines and run summary
+
+With `INFOLOG=true` (default) the log file (`/var/log/acmehandler`, and Syslog if configured) contains per run:
+
+```
+INFO Run started: 240 domains configured, BATCH_SIZE=10 BATCH_PAUSE=30 MAX_RENEWALS_PER_RUN=0
+INFO PROGRESS: batch of 10 renewals completed - domains_checked=57/240 renewals_started=10 deferred=0 - pausing 30s
+INFO SUMMARY: total=240 checked=240 renewals_started=18 skipped_within_threshold=219 deferred=3 acme_errors=0 duration=412s
+```
+
+`deferred` are renewals postponed to the next run because `MAX_RENEWALS_PER_RUN` was reached. The same summary is added to the report. The report is built in a temporary file during the run and is e-mailed when reporting is enabled; set `REPORT_FILE` to also keep a copy of the latest report on disk.
+
 
 The f5acmehandler utility can generate reports on renewal functions and send an email via SMTP configuration. This configuration is stored in the ```/shared/acme/config_reporting``` file:
 
