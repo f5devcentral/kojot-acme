@@ -108,8 +108,11 @@ Within the ```/shared/acme/config``` file are a number of additional client attr
 | CONTACT_EMAIL        | Defines the registration account name and must be unique per provider requirements                                                                                                                                                                                              |
 | OCSP_MUST_STAPLE     | Option to add CSR-flag indicating OCSP stapling to be mandatory (default: no)                                                                                                                                                                                                   |
 | THRESHOLD            | Threshold in days when a certificate must be renewed (default: 30 days)                                                                                                                                                                                                         |
-| VALIDATION_TIMEOUT   | Amount of seconds to wait for domain validation processing until erroring out (default: 0 => no timeout)                                                                                                                                                                        |
-| ORDER_TIMEOUT        | Amount of seconds to wait for processing of order until erroring out (default: 0 => no timeout)                                                                                                                                                                                 |
+| VALIDATION_TIMEOUT   | Amount of seconds to wait for domain validation processing until erroring out (default: 120; 0 is replaced by 120, the handler never waits forever)                                                                                                                             |
+| ORDER_TIMEOUT        | Amount of seconds to wait for processing of order until erroring out (default: 120; 0 is replaced by 120, the handler never waits forever)                                                                                                                                      |
+| START_JITTER_MAX     | Max random start delay (seconds) for scheduled runs, so devices do not start in the same second. Not applied to interactive or `--domain` runs. 0 disables (default: 60)                                                                                                       |
+| BATCH_SIZE / BATCH_PAUSE | Pause `BATCH_PAUSE` seconds after every `BATCH_SIZE` renewals so mcpd/restjavad can recover. `BATCH_SIZE=0` disables (default: 10 / 30)                                                                                                                                     |
+| MAX_RENEWALS_PER_RUN | Max renewals started per run; the rest is picked up by the next scheduled run. 0 = unlimited (default: 0)                                                                                                                                                                       |
 | ACME_METHOD          | Defines the ACMEv2 validation method to use (http-01, or dns-01) (default: http-01)                                                                                                                                                                                             |
 | DNS_2_PHASE          | When using dns-01 validation, enabled manual 2 phase validation (create DNS entry manually, clean DNS entry manually)                                                                                                                                                           |
 | DNS_DELAY            | When using dns-01 validation, defines the delay between deploying the DNS validation, and cleaning up the DNS entry (allows additional time for slow changes)                                                                                                                   |
@@ -119,6 +122,8 @@ Within the ```/shared/acme/config``` file are a number of additional client attr
 | ALWAYS_GENERATE_KEY  | Set to true to always generate a private key. Otherwise a CSR is created from an existing key to support HSM/FIPS environments (default: false)                                                                                                                                 |
 | CHECK_REVOCATION     | Set to true to attempt OCSP revocation check on existing certificates (default: false)                                                                                                                                                                                          |
 | ERRORLOG             | Set to true to generate error logging (default: true)                                                                                                                                                                                                                           |
+| INFOLOG             | Set to true to log INFO lines (run start, progress after every batch, run summary) to the log file (default: true) |
+| REPORT_FILE         | Path to write the report of the latest run to (overwritten each run, mode 600; independent of e-mail reporting). Empty disables (default: empty) |
 | DEBUGLOG             | Set to true to generate debug logging (default: false)                                                                                                                                                                                                                          |
 | SYSLOG               | Set to a Syslog facility and severity level if Syslog is required for log events (ex. local0.err). Leave empty to disable Syslog.                                                                                                                                               |
 | DEVICEHOOK           | Set to the name of a local Bash script to be used to copy a certificate and key to a control plane location. Used to support ACME renewal for device certificates. Example: DEVICEHOOK="/shared/acme/f5devicehook.sh"                                                           |
@@ -186,7 +191,9 @@ The ```f5acmehandler.sh``` utility script also supports a set of commandline opt
 |-------------------------------|--------------------------------------------------------------------------------------------------|
 | --force                       | Overrides the default certificate renewal threshold check (default 30 days)                     |
 | --domain [domain]             | Performs ACME renewal functions for a single specified domain. Can be combined with --force<br />Examples:<br />--domain www.foo.com<br />--domain www.bar.com --force      |
-| --listaccounts                | Lists the registered ACME provider accounts                                                      |
+| --dryrun                      | Read-only summary (expiry distribution, missing/expired/due certificates, planned work); no ACME calls or changes. Combine with --domain or --force |
+| --listaccounts                | Lists the registered ACME provider accounts (all accounts* directories)                          |
+| --register-account [id] --ca [url] | One-time interactive EAB registration of account id (needs /shared/acme/config_[id]); ACTIVE unit only. Put-flags (--local, --verbose) go before it |
 | --schedule [cron]             | Takes a cron string and installs this utility as a cron-scheduled process                        |
 | --testrevocation [domain]     | Attempt to performs an OCSP revocation check on an existing certificate (domain)
 | --uninstall                   | Deletes the cron scheduling                                                                      |
@@ -345,6 +352,62 @@ External Account Binding (EAB) "pre-authentication" is defined in the [ACME RFC]
 EAB_KID=kid-1
 EAB_HMAC_KEY=zWNDZM6eQGHWpSRTPal5eIUYFTu7EajVIoguysqZ9wG44nMEtx3MUAsUDkMTQ12W
 ```
+
+<br />
+
+</details>
+
+<details>
+<summary><b>Multiple ACME accounts on the same directory URL</b></summary>
+
+#### Why
+Some CAs (for example DigiCert or Sectigo) bind an ACME account to a customer through EAB credentials, while every customer uses the same ACME directory URL. By default the utility keeps one account per directory URL under ```/shared/acme/accounts```. To keep customers separated, each customer gets its own account directory (```/shared/acme/accounts_<id>```) and its own config file (```/shared/acme/config_<id>```). Never share one account between customers.
+
+The account id must match ```^[a-z0-9][a-z0-9-]{0,62}$```.
+
+#### The config_<id> template
+A file passed with ```--config``` **replaces** ```/shared/acme/config``` entirely. It must therefore be complete: copy ```/shared/acme/config``` to ```/shared/acme/config_<id>``` and change only what differs. ```ACCOUNTDIR``` is required, must be an absolute path and must be exactly ```/shared/acme/accounts_<id>``` (```--register-account``` refuses anything else). Do **not** put EAB_KID or EAB_HMAC_KEY in this file: remove any such lines from the copied config (the EAB section above describes them for ```/shared/acme/config```, which does not apply here).
+
+```bash
+# /shared/acme/config_<id>  (complete copy of /shared/acme/config, plus:)
+ACCOUNTDIR=/shared/acme/accounts_<id>
+CONTACT_EMAIL=customer@example.com
+```
+
+#### Data group record format
+In ```dg_acme_config``` the domain is the data group **key**; the handler adds ```-d <domain>``` itself. The value of a record that uses a customer account points to the CA and to the config file (EAB_KID, EAB_HMAC_KEY, ACCOUNTDIR and CONTACT_EMAIL are reset for every record; DNSAPI is not: a config without DNSAPI keeps the DNSAPI that is current in the run (normally that of ```/shared/acme/config```), unchanged from earlier versions):
+
+```
+<domain> := --ca <directory-url> --config /shared/acme/config_<id>
+example.com := --ca https://acme.example-ca.com/directory --config /shared/acme/config_<id> -d www.example.com
+```
+
+The second line shows an additional SAN (```-d www.example.com``` for key ```example.com```); the domain itself is the key and needs no ```-d```.
+
+A record whose account directory is ```/shared/acme/accounts_<id>``` is never registered automatically: if its ```account_key.pem``` is missing, the run logs a PANIC with the ```--register-account``` command to use and skips the record. All other records (no ```--config```, the default ACCOUNTDIR, or another custom ACCOUNTDIR such as an EAB-in-config setup) are registered automatically as before.
+
+#### Registering the account (--register-account)
+Run once per account, on the **ACTIVE** unit, in an interactive terminal.
+
+**Rollout order:** update the handler on **both** peers before the first ```--register-account```. An older handler on the ACTIVE unit tars only ```./accounts/``` and can overwrite ```f5_acme_account_state``` without the ```accounts_*``` directories. On an HA pair no extra step (and no ```--save```) is needed after the rollout: the normal run syncs the state. ```--save``` only matters on a non-HA system.
+
+1. Create ```/shared/acme/config_<id>``` as described above.
+2. Run: ```f5acmehandler.sh --register-account <id> --ca <directory-url>```. Put-flags such as ```--local``` or ```--verbose``` must come **before** ```--register-account```; they are ignored when placed after it. The ```--ca``` value must be byte-identical to the ```--ca``` in the ```dg_acme_config``` records (a trailing slash gives a different account directory hash). Do not combine with ```--local``` unless intended: ```--local --register-account``` skips the config pull and pushes the local ```config*``` files, overwriting the central config state.
+3. Enter EAB_KID and EAB_HMAC_KEY when prompted (read from /dev/tty, the HMAC is not echoed). Both must match ```^[A-Za-z0-9._~+/=-]+$``` and be at most 1024 characters.
+
+What it does: validates the id and URL, checks that ```config_<id>``` exists with the correct ACCOUNTDIR and no EAB lines, takes the run lock, pulls the iFile state first, refuses if the account is already registered (or reports an incomplete earlier registration: ```account_key.pem``` exists without ```registration_info.json```; check and remove that account subdirectory manually, then run again), writes a temporary config (0600 in /dev/shm) containing the EAB values, runs ```dehydrated --register --accept-terms```, shreds the temporary file (also on failure or on INT/TERM/HUP), pushes the account state and config state to the iFiles and reads them back (the new ```account_key.pem``` and ```config_<id>``` must be in them, otherwise it exits with an error). Then run a config-sync to the device group.
+
+#### Listing accounts
+```--listaccounts``` lists the accounts found in the ```accounts``` and ```accounts_*``` directories. For custom directories an extra ```ACCOUNT: <dirname>``` line is printed.
+
+#### HA behaviour
+All ```accounts*/``` and ```config*``` files are synced via the iFiles ```f5_acme_account_state``` and ```f5_acme_config_state```. The standby unit only has an account after it has been ACTIVE once and pulled the state. Any later edit of an existing ```config*``` file (including ```config_<id>``` on the active unit) is overwritten by the next pull, unless you make the change with ```--local``` (```--save``` is only needed on a non-HA system). Edit ```config_<id>``` before the first run, or use ```--local``` for later changes.
+
+#### Security notes
+* The handler never passes EAB values on its own command line, and they are never written to logs, Git or data groups.
+* The upstream dehydrated passes the hex HMAC to ```openssl dgst -macopt``` on its command line for a few milliseconds during registration; it is visible during that time to any local user who can run ```ps```.
+* ```account_key.pem``` stays on the F5 and travels inside the ```f5_acme_account_state``` iFile.
+* Use one account per customer and never share it.
 
 <br />
 
@@ -805,7 +868,18 @@ Working with BIG-IQ primarily involves "Script Management", and can broken down 
 <details>
 <summary><b>Reporting</b></summary>
 
-<br />
+#### Log lines and run summary
+
+With `INFOLOG=true` (default) the log file (`/var/log/acmehandler`, and Syslog if configured) contains per run:
+
+```
+INFO Run started: 240 domains configured, BATCH_SIZE=10 BATCH_PAUSE=30 MAX_RENEWALS_PER_RUN=0
+INFO PROGRESS: batch of 10 renewals completed - domains_checked=57/240 renewals_started=10 deferred=0 - pausing 30s
+INFO SUMMARY: total=240 checked=240 renewals_started=18 skipped_within_threshold=219 deferred=3 acme_errors=0 duration=412s
+```
+
+`deferred` are renewals postponed to the next run because `MAX_RENEWALS_PER_RUN` was reached. The same summary is added to the report. The report is built in a temporary file during the run and is e-mailed when reporting is enabled; set `REPORT_FILE` to also keep a copy of the latest report on disk.
+
 
 The f5acmehandler utility can generate reports on renewal functions and send an email via SMTP configuration. This configuration is stored in the ```/shared/acme/config_reporting``` file:
 
