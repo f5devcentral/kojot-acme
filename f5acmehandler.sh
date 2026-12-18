@@ -136,7 +136,7 @@ f5_process_dehydrated() {
 
    ## Add default --config if not specified
    if ! echo "$dehcmd" | grep -q -- '--config'; then
-      dehcmd="$dehcmd --config /shared/acme/config"
+      dehcmd="$dehcmd --config ${ACMEDIR}/config"
    fi
 
    ## Split string into array and run Dehydrated request
@@ -201,6 +201,15 @@ f5_process_config_file() {
    DEBUGLOG=false
    CHECK_REVOCATION=false
    ACME_METHOD="http-01"
+
+   ## Reset per-record values so a previous domain's config cannot leak into this one
+   ## (DNSAPI is deliberately not reset: a config without DNSAPI keeps the DNSAPI that is current in the run (normally
+   ## that of /shared/acme/config) - unchanged from earlier versions)
+   # shellcheck disable=SC2034  # consumed by the sourced per-record config / dehydrated, only reset here
+   EAB_KID=""
+   EAB_HMAC_KEY=""
+   ACCOUNTDIR=""
+   CONTACT_EMAIL=""
 
    ## Extract --config value and read config values
    if [[ "$COMMAND" =~ "--config " ]]; then COMMAND_CONFIG=$(echo "$COMMAND" | sed -E 's/.*(--config+\s[^[:space:]]+).*/\1/g;s/"//g'); else COMMAND_CONFIG=""; fi
@@ -568,8 +577,23 @@ f5_process_handler_config() {
    fi
 
    ## Validation check: Defined provider should be registered
-   if [[ "$(f5_process_check_registered $COMMAND)" == "notfound" ]]
+   if [[ "$(f5_process_check_registered "$COMMAND")" == "notfound" ]]
    then
+      REC_ACCOUNTDIR=$(f5_record_accountdir "$COMMAND")
+      ## No account dir (the --config file is missing): already reported by the config PANIC above, skip silently
+      ## (return, not continue: continue inside a function does not reach the caller's loop on newer bash (5.3))
+      [[ -z "${REC_ACCOUNTDIR}" ]] && return 0
+      ## ${ACMEDIR}/accounts_<id> (customer account, registered once with --register-account): never auto-register in a
+      ## run. Every other account dir (default, or e.g. an upstream EAB-in-config dir) keeps auto-registering as before.
+      REC_ID="${REC_ACCOUNTDIR#"${ACMEDIR}"/accounts_}"
+      if [[ "${REC_ID}" != "${REC_ACCOUNTDIR}" && -n "${REC_ID}" && "${REC_ID}" != */* ]]
+      then
+         REC_CA=$(echo "$COMMAND" | sed -E 's/.*(--ca+\s[^[:space:]]+).*/\1/g;s/"//g;s/--ca //g')
+         f5_process_errors "PANIC: Account for (${DOMAIN}) not registered in ${REC_ACCOUNTDIR}. Skipping. Run: f5acmehandler.sh --register-account ${REC_ID} --ca ${REC_CA}\n"
+         echo "    PANIC: Account for (${DOMAIN}) not registered in ${REC_ACCOUNTDIR}. Skipping. Run: f5acmehandler.sh --register-account ${REC_ID} --ca ${REC_CA}" >> "${REPORT}"
+         return 0
+      fi
+
       f5_process_errors "DEBUG: Defined ACME provider not registered. Registering.\n"
       echo "    Defined ACME provider not registered. Registering." >> ${REPORT}
 
@@ -588,6 +612,12 @@ f5_process_handler_config() {
 
    ## Start logging
    f5_process_errors "DEBUG (handler function: f5_process_handler_config)\n   VAR: DOMAIN=${DOMAIN}\n   VAR: COMMAND=${COMMAND}\n"
+
+   ## Which account and directory this record uses (ids and URL only: never keys or EAB values)
+   _sel_dir=$(f5_record_accountdir "${COMMAND}"); _sel_id="${_sel_dir#"${ACMEDIR}"/accounts_}"
+   [[ "${_sel_id}" == "${_sel_dir}" || -z "${_sel_id}" || "${_sel_id}" == */* ]] && _sel_id="default"
+   _sel_ca=$(echo "${COMMAND}" | sed -E 's/.*(--ca+\s[^[:space:]]+).*/\1/g;s/"//g;s/--ca //g')
+   f5_process_errors "DEBUG: ACME account selection for (${DOMAIN}): account=${_sel_id} directory=${_sel_ca}\n"
 
    ## Error test: check if cert exists in BIG-IP config
    certexists=true; f5_cert_exists "${ALIAS}" || certexists=false
@@ -689,11 +719,34 @@ f5_process_handler_config() {
 }
 
 
-## Function: process_check_registered --> tests for local registration
+## Function: account_hash --> account folder name for a CA url, identical to dehydrated's CAHASH (echo adds the trailing newline that dehydrated hashes too)
+f5_account_hash() {
+   echo "${1}" | openssl base64 -e | tr -d '\n\r' | sed -e 's:=*$::g' -e 'y:+/:-_:'
+}
+
+## Function: record_accountdir --> account folder dehydrated uses for a record: ACCOUNTDIR from its --config file, else
+## dirname(config)/accounts, else ${ACMEDIR}/accounts. Empty when the --config file does not exist.
+f5_record_accountdir() {
+   local INCOMMAND="${1}" cfg
+   if [[ "$INCOMMAND" =~ "--config " ]]
+   then
+      cfg=$(echo "$INCOMMAND" | sed -E 's/.*(--config+\s[^[:space:]]+).*/\1/g;s/"//g;s/--config //g')
+      [[ -f "$cfg" ]] || return 0
+      # shellcheck disable=SC1090
+      ( BASEDIR="$(dirname "$cfg")"; ACCOUNTDIR=; . "$cfg" >/dev/null 2>&1; echo "${ACCOUNTDIR:-${BASEDIR}/accounts}" )
+   else
+      echo "${ACMEDIR}/accounts"
+   fi
+}
+
+## Function: process_check_registered --> tests for local registration (honors ACCOUNTDIR from a record's --config file)
+## Registered = account_key.pem exists: dehydrated creates the hash folder on every call and leaves it after a failed
+## registration. -f follows dehydrated's OLDCA symlink, so the LE v01->v02 account reuse keeps working.
 f5_process_check_registered() {
-   local INCOMMAND="${1}"
-   account=$(echo "$INCOMMAND" | sed -E 's/.*(--ca+\s[^[:space:]]+).*/\1/g;s/"//g;s/--ca //g' | base64 | sed -E 's/=//g')
-   if [[ -d "${ACMEDIR}/accounts/${account}" ]]
+   local INCOMMAND="${1}" ca accountdir
+   ca=$(echo "$INCOMMAND" | sed -E 's/.*(--ca+\s[^[:space:]]+).*/\1/g;s/"//g;s/--ca //g')
+   accountdir=$(f5_record_accountdir "$INCOMMAND")
+   if [[ -n "${accountdir}" && -f "${accountdir}/$(f5_account_hash "$ca")/account_key.pem" ]]
    then
       echo "found"
    else
@@ -701,6 +754,26 @@ f5_process_check_registered() {
    fi
 }
 
+
+## Function: account_dirs --> relative paths of all account folders in ACMEDIR (default ./accounts plus per-config ./accounts_*), sorted, for tar and checksum
+f5_account_dirs() {
+   local d
+   for d in "${ACMEDIR}"/accounts "${ACMEDIR}"/accounts_*
+   do
+      [[ -d "$d" ]] && echo "./$(basename "$d")"
+   done | LC_ALL=C sort
+}
+
+## Function: account_checksum --> md5 over all files in all account folders (identical to the previous hardcoded form when only ./accounts exists)
+f5_account_checksum() {
+   local d dirs=()
+   while read -r d
+   do
+      dirs+=("${ACMEDIR}/${d#./}")
+   done < <(f5_account_dirs)
+   [[ ${#dirs[@]} -eq 0 ]] && dirs=("${ACMEDIR}/accounts")
+   find "${dirs[@]}" -type f \( -path "*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}'
+}
 
 ## Function: process_get_configs --> pulls configs from iFile central store into local folder
 f5_process_get_configs() {
@@ -749,7 +822,7 @@ f5_process_get_configs() {
       ## Generate checksum on accounts state file (accounts folder)
       # STARTSUM=$(find -type f \( -path "./accounts/*" -o -name "config*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
       # ACCTSTARTSUM=$(find -type f \( -path "./accounts/*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
-      ACCTSTARTSUM=$(find "${ACMEDIR}/accounts" -type f \( -path "*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
+      ACCTSTARTSUM=$(f5_account_checksum)
       
       ## Generate checksum on config state files (config* files)
       # CONFSTARTSUM=$(find -type f \( -name "config*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
@@ -800,7 +873,7 @@ f5_process_put_configs() {
       ## Generate checksum on state files (accounts folder)
       # ENDSUM=$(find -type f \( -path "./accounts/*" -o -name "config*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
       # ACCTENDSUM=$(find -type f \( -path "./accounts/*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
-      ACCTENDSUM=$(find "${ACMEDIR}/accounts" -type f \( -path "*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
+      ACCTENDSUM=$(f5_account_checksum)
 
       ## Generate checksum on state files (config files)
       # CONFENDSUM=$(find -type f \( -name "config*" \) -exec md5sum {} \; | sort -k 2 | md5sum | awk -F" " '{print $1}')
@@ -822,7 +895,8 @@ f5_process_put_configs() {
          ## First compress and base64-encode the accounts folder and config files
          # tar -czf - accounts/ config* | base64 -w 0 > data.b64
          cd "${ACMEDIR}"
-         tar -czf - "./accounts/" | base64 -w 0 > "${ACMEDIR}/accounts.b64"
+         mapfile -t _acctdirs < <(f5_account_dirs)
+         tar -czf - "${_acctdirs[@]}" | base64 -w 0 > "${ACMEDIR}/accounts.b64"
 
          ## Test if the iFile exists (f5_acme_account_state)
          ifileexists=true && [[ "$(tmsh list sys file ifile f5_acme_account_state 2>&1)" =~ "was not found" ]] && ifileexists=false
@@ -946,13 +1020,244 @@ f5_process_revocation_check() {
 
 ## Function: process_listaccounts --> loop through the accounts folder and print the encoded and decoded values for each registered account
 f5_process_listaccounts() {
-   printf "\nThe following ACME providers are registered:\n\n"
-   for acct in ${ACMEDIR}/accounts/*
+   printf "
+The following ACME providers are registered:
+
+"
+   local dir dirname acct acct_tmp
+   while read -r dir
    do
-      acct_tmp=$(echo $acct | sed -E 's/.*\/accounts\///')
-      printf "   PROVIDER: $(f5_process_base64_decode $acct_tmp)\n"
-      printf "   LOCATION: ${ACMEDIR}/accounts/$acct_tmp\n\n"
-   done
+      dirname="${dir#./}"
+      for acct in "${ACMEDIR}/${dirname}"/*
+      do
+         [[ -d "$acct" ]] || continue
+         acct_tmp="${acct##*/}"
+         printf "   PROVIDER: %s
+" "$(f5_process_base64_decode "$acct_tmp")"
+         [[ "$dirname" != "accounts" ]] && printf "   ACCOUNT: %s
+" "$dirname"
+         printf "   LOCATION: %s/%s/%s
+
+" "${ACMEDIR}" "${dirname}" "$acct_tmp"
+      done
+   done < <(f5_account_dirs)
+}
+
+
+## Function: register_cleanup --> shred (or remove) the temporary EAB config file; safe to call more than once
+F5_REG_TMP=""
+f5_register_cleanup() {
+   if [[ -n "${F5_REG_TMP}" && -e "${F5_REG_TMP}" ]]
+   then
+      if command -v shred >/dev/null 2>&1
+      then
+         shred -u "${F5_REG_TMP}" 2>/dev/null || rm -f "${F5_REG_TMP}"
+      else
+         rm -f "${F5_REG_TMP}"
+      fi
+   fi
+   F5_REG_TMP=""
+}
+
+## Function: register_abort --> signal trap during registration: shred the temp file, drop the run report, exit with <code>
+f5_register_abort() {
+   f5_register_cleanup
+   if [[ -n "${REPORT:-}" && -f "${REPORT}" ]]; then rm -f "${REPORT}"; fi
+   exit "${1}"
+}
+
+## Function: ifile_contains --> true when the (base64 tar.gz) iFile <name> lists <relative path>, with or without leading ./
+f5_ifile_contains() {
+   local name="${1}" rel="${2#./}" path list
+   path=$(tmsh list sys file ifile "${name}" -hidden 2>/dev/null | grep cache-path | sed -E 's/^\s+cache-path\s//')
+   [[ -n "${path}" && -f "${path}" ]] || return 1
+   list=$(base64 -d < "${path}" 2>/dev/null | tar tz 2>/dev/null)
+   grep -qxF -e "${rel}" -e "./${rel}" <<< "${list}"
+}
+
+## Function: register_check_config --> config_<id> must exist and set ACCOUNTDIR to ${ACMEDIR}/accounts_<id> (absolute,
+## inside ACMEDIR so the account is part of the iFile account state). Sourced in a subshell, BASEDIR as dehydrated sets it.
+f5_register_check_config() {
+   local ID="${1}" cfg="${ACMEDIR}/config_${1}" accountdir
+   if [[ ! -f "${cfg}" ]]
+   then
+      echo "ERROR: ${cfg} does not exist. Create config_${ID} first (copy of config, ACCOUNTDIR=${ACMEDIR}/accounts_${ID}, no EAB)." >&2
+      return 1
+   fi
+   if grep -qE '^[[:space:]]*(export[[:space:]]+)?EAB_' "${cfg}"
+   then
+      echo "ERROR: ${cfg} sets EAB_KID/EAB_HMAC_KEY. Remove those lines: --register-account prompts for the EAB values." >&2
+      return 1
+   fi
+   # shellcheck disable=SC1090
+   accountdir=$( ( BASEDIR="$(dirname "${cfg}")"; ACCOUNTDIR=; . "${cfg}" >/dev/null 2>&1; echo "${ACCOUNTDIR}" ) )
+   if [[ "${accountdir}" != "${ACMEDIR}/accounts_${ID}" ]]
+   then
+      echo "ERROR: ACCOUNTDIR in ${cfg} must be the absolute path ${ACMEDIR}/accounts_${ID} (found: '${accountdir}')." >&2
+      return 1
+   fi
+   return 0
+}
+
+## Function: process_register_account --> one-time EAB registration of a customer account (--register-account <id> --ca <url>)
+## EAB_KID/EAB_HMAC_KEY are read from the terminal and only ever written to a 0600 temp file in /dev/shm that is passed to
+## dehydrated with --config and shredded afterwards (also on failure and on INT/TERM/HUP). They are never passed as an
+## argument, exported, logged or echoed. On success the account state is pushed to iFile f5_acme_account_state at once.
+## Test hooks, honoured only when F5_ACME_SOURCE_ONLY is set (the tests); production always uses /dev/shm and /dev/tty:
+## F5_ACME_SHM_DIR replaces /dev/shm; F5_ACME_TTY replaces /dev/tty and skips the "stdin must be a terminal" check so
+## tests can feed the prompts from a file.
+f5_process_register_account() {
+   local ID="${1}" CA="${2}" hash keyfile regfile shmdir tty rc
+   local kid="" hmac=""
+   local id_regex='^[a-z0-9][a-z0-9-]{0,62}$'
+   local ca_regex='^https://[^[:space:]"'"'"';`$\\]+$'
+   local eab_regex='^[A-Za-z0-9._~+/=-]+$'
+
+   ## Never trace this function: xtrace would print the EAB values
+   case "$-" in *x*) set +x; echo "NOTE: xtrace disabled for --register-account." >&2 ;; esac
+
+   ## Validate everything before touching disk or tmsh
+   if [[ ! "${ID}" =~ ${id_regex} ]]
+   then
+      echo "ERROR: invalid account id. Use lowercase letters, digits and '-' (max 63, not starting with '-')." >&2
+      return 1
+   fi
+   if [[ ! "${CA}" =~ ${ca_regex} ]]
+   then
+      echo "ERROR: invalid --ca value. Expected an https:// ACME directory URL without spaces, quotes or ';'." >&2
+      return 1
+   fi
+   f5_register_check_config "${ID}" || return 1
+
+   tty="/dev/tty"; shmdir="/dev/shm"
+   if [[ -n "${F5_ACME_SOURCE_ONLY:-}" ]]
+   then
+      tty="${F5_ACME_TTY:-/dev/tty}"
+      shmdir="${F5_ACME_SHM_DIR:-/dev/shm}"
+   fi
+   if [[ "${tty}" == "/dev/tty" ]] && { [[ ! -t 0 ]] || ! { : < /dev/tty; } 2>/dev/null; }
+   then
+      echo "ERROR: --register-account requires an interactive terminal (EAB values are prompted, never passed as arguments)." >&2
+      return 1
+   fi
+   if [[ ! -d "${shmdir}" || ! -w "${shmdir}" ]]
+   then
+      echo "ERROR: ${shmdir} is not a writable directory (tmpfs is required for the temporary EAB file)." >&2
+      return 1
+   fi
+
+   ## Only on the ACTIVE unit (same test as a regular run), and never concurrently with a run
+   if [[ "$(tmsh show cm failover-status | grep -c ACTIVE)" != "1" ]]
+   then
+      echo "ERROR: this BIG-IP is not ACTIVE. Register accounts on the ACTIVE unit only." >&2
+      return 1
+   fi
+   exec 9>"${HANDLER_LOCKFILE}" || { echo "ERROR: cannot open lock file ${HANDLER_LOCKFILE}" >&2; return 1; }
+   if ! flock -n 9
+   then
+      echo "ERROR: another f5acmehandler run is in progress. Try again later." >&2
+      return 1
+   fi
+
+   ## Pull the central state first (same as a run with --save), so the push afterwards does not drop accounts
+   f5_load_run_settings
+   SAVECONFIG="yes"
+   cd "${ACMEDIR}" || return 1
+   if ! f5_process_get_configs
+   then
+      echo "ERROR: could not read the iFile state. Nothing registered." >&2
+      return 1
+   fi
+   f5_register_check_config "${ID}" || return 1
+
+   hash=$(f5_account_hash "${CA}")
+   keyfile="${ACMEDIR}/accounts_${ID}/${hash}/account_key.pem"
+   regfile="${ACMEDIR}/accounts_${ID}/${hash}/registration_info.json"
+   if [[ -f "${keyfile}" && -f "${regfile}" ]]
+   then
+      echo "ERROR: account ${ID} is already registered for ${CA} (${keyfile}). Not registering again." >&2
+      return 1
+   fi
+   if [[ -f "${keyfile}" ]]
+   then
+      ## dehydrated only removes the key on its own failure path; an interrupted run can leave it without registration_info.json
+      echo "ERROR: a previous registration of ${ID} for ${CA} was incomplete: ${keyfile} exists but ${regfile} does not." >&2
+      echo "       Check and remove ${ACMEDIR}/accounts_${ID}/${hash} manually, then run --register-account again." >&2
+      return 1
+   fi
+
+   ## Prompt for the EAB values on the terminal (HMAC not echoed); one fd so both lines come from the same stream
+   if ! exec 8<"${tty}"
+   then
+      echo "ERROR: cannot read from ${tty}." >&2
+      return 1
+   fi
+   printf "EAB_KID: " >&2
+   IFS= read -r -u 8 kid
+   printf "EAB_HMAC_KEY (input hidden): " >&2
+   IFS= read -r -s -u 8 hmac
+   printf "\n" >&2
+   exec 8<&-
+   kid="${kid%$'\r'}"; hmac="${hmac%$'\r'}"
+   if [[ ! "${kid}" =~ ${eab_regex} || ! "${hmac}" =~ ${eab_regex} || ${#kid} -gt 1024 || ${#hmac} -gt 1024 ]]
+   then
+      kid=""; hmac=""
+      echo "ERROR: EAB_KID and EAB_HMAC_KEY must be non-empty and contain only letters, digits and ._~+/=- characters." >&2
+      return 1
+   fi
+
+   ## Temp config = BASEDIR as for config_<id> + copy of config_<id> + EAB. Created 0600, removed on every exit path.
+   trap 'f5_register_cleanup' EXIT
+   trap 'f5_register_abort 130' INT
+   trap 'f5_register_abort 143' TERM
+   trap 'f5_register_abort 129' HUP
+   F5_REG_TMP=$(umask 077 && mktemp "${shmdir}/f5acme_register.XXXXXX") || { F5_REG_TMP=""; kid=""; hmac=""; echo "ERROR: cannot create a temp file in ${shmdir}." >&2; return 1; }
+   chmod 600 "${F5_REG_TMP}"
+   {
+      printf "BASEDIR=%q\n" "${ACMEDIR}"
+      cat "${ACMEDIR}/config_${ID}"
+      printf "\nEAB_KID=%q\nEAB_HMAC_KEY=%q\n" "${kid}" "${hmac}"
+   } > "${F5_REG_TMP}"
+   kid=""; hmac=""
+
+   ## Register. Output goes to the operator's terminal only, never to the log or the report. dehydrated is called
+   ## directly (same as f5_process_dehydrated with an explicit --config) so env can drop SHELLOPTS/BASH_ENV: the
+   ## operator's shell must not trace or hook the sourcing of the temp config inside dehydrated.
+   env -u SHELLOPTS -u BASH_ENV "${ACMEDIR}/bin/dehydrated" --register --accept-terms --ca "${CA}" --config "${F5_REG_TMP}"
+   rc=$?
+   f5_register_cleanup
+   trap - EXIT INT TERM HUP
+
+   if [[ "${rc}" -ne 0 || ! -f "${keyfile}" ]]
+   then
+      f5_process_errors "ERROR: --register-account ${ID} (${CA}) failed. See the terminal output. EAB not stored.\n"
+      echo "ERROR: registration of ${ID} failed (dehydrated exit code ${rc}). The temporary EAB file has been removed." >&2
+      return 1
+   fi
+   f5_process_errors "INFO --register-account ${ID} (${CA}) registered. Pushing account state to iFile.\n"
+
+   ## Push immediately (as --save would), do not wait for the end of a regular run.
+   ## Force the config state push too: CONFSTARTSUM was taken before the config pull and tar xz never removes a
+   ## local-only config_<id>, so put would otherwise never send it and the peer could not renew after a failover.
+   ## Safe: after the pull, local config* = central config* + local-only files.
+   CONFSTATEEXISTS="no"
+   f5_process_put_configs
+
+   ## Read the pushed iFiles back: the new account key and config_<id> must really be in the central state
+   if ! f5_ifile_contains f5_acme_account_state "accounts_${ID}/${hash}/account_key.pem"
+   then
+      f5_process_errors "ERROR: --register-account ${ID}: iFile f5_acme_account_state does not contain the new account after the push.\n"
+      echo "ERROR: account ${ID} is registered locally, but iFile f5_acme_account_state does not contain it after the push. Run with --save." >&2
+      return 1
+   fi
+   if ! f5_ifile_contains f5_acme_config_state "config_${ID}"
+   then
+      f5_process_errors "ERROR: --register-account ${ID}: iFile f5_acme_config_state does not contain config_${ID} after the push.\n"
+      echo "ERROR: account ${ID} is registered, but iFile f5_acme_config_state does not contain config_${ID} after the push. Run with --local --save." >&2
+      return 1
+   fi
+   echo "Account ${ID} registered for ${CA} and pushed to iFile f5_acme_account_state. Run a config-sync to the device group." >&2
+   return 0
 }
 
 
@@ -1216,6 +1521,7 @@ f5_command_help() {
   printf "Usage: %s [--force] [--domain <domain>]\n"
   printf "Usage: %s [--dryrun] [--domain <domain>]\n"
   printf "Usage: %s [--listaccounts]\n"
+  printf "Usage: %s [--local] --register-account <id> --ca <url>\n"
   printf "Usage: %s [--schedule <cron>]\n"
   printf "Usage: %s [--testrevocation <domain>]\n"
   printf "Usage: %s [--uninstall]\n"
@@ -1229,6 +1535,7 @@ f5_command_help() {
   printf " --dryrun:\t\t\tRead-only summary: expiry distribution, due/expired/missing certs and planned work. No renewals\n"
   printf " --domain <domain>:\t\tRenew a single domain (ex. --domain www.f5labs.com)\n"
   printf " --listaccounts:\t\tPrint a list of all registered ACME providers\n"
+  printf " --register-account <id> --ca <url>:\n\t\t\t\tOne-time EAB registration of account <id> (needs %s/config_<id>). Prompts for\n\t\t\t\tEAB_KID/EAB_HMAC_KEY on the terminal and pushes the account state to iFile. ACTIVE unit only\n" "${ACMEDIR}"
   printf " --schedule <cron>:\t\tInstall/update the scheduler. See REPO for scheduling instructions\n"
   printf " --testrevocation <domain>:\tAttempt to performs an OCSP revocation check on an existing certificate (domain)\n"
   printf " --uninstall:\t\t\tUninstall the scheduler\n"
@@ -1254,6 +1561,21 @@ f5_main() {
          --listaccounts)
            f5_process_listaccounts
            exit 0
+           ;;
+
+         --register-account)
+           shift 1
+           if [[ -z "${1:-}" || "${2:-}" != "--ca" || -z "${3:-}" ]]; then
+             printf "\n--register-account requires <id> --ca <url>. Please see --help:" >&2
+             echo >&2
+             f5_command_help >&2
+             rm -f "${REPORT}"
+             exit 1
+           fi
+           f5_process_register_account "${1}" "${3}"
+           rc=$?
+           rm -f "${REPORT}"
+           exit "${rc}"
            ;;
 
          --schedule)
@@ -1335,6 +1657,8 @@ f5_main() {
 
 ## Script entry
 # REPORT=$(mktemp)
+## Test hook: allow sourcing the functions without running the handler
+[[ -n "${F5_ACME_SOURCE_ONLY:-}" ]] && return 0
 REPORT=$(umask 077 && mktemp)
 echo "ACMEv2 Renewal Report: $(date)\n\n" > ${REPORT}
 f5_main "${@:-}"
